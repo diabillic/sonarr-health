@@ -282,7 +282,8 @@ def run_agent(client: OpenCodeGo, tools: list[Tool], problems: str) -> str | Non
     return None
 
 
-def escalate(sonarr: Sonarr, state: State, cfg: Config, findings: list[Finding]) -> str | None:
+def escalate(sonarr: Sonarr, state: State, cfg: Config, findings: list[Finding],
+             instance_name: str = "") -> str | None:
     pending = [f for f in findings if f.escalate]
     if not pending or not cfg.escalation_enabled:
         return None
@@ -292,6 +293,8 @@ def escalate(sonarr: Sonarr, state: State, cfg: Config, findings: list[Finding])
         return None
 
     problems = _redact([{"summary": f.summary, "details": f.details} for f in pending])
+    if instance_name:
+        problems = f"Instance: {instance_name}\n{problems}"
     try:
         text = run_agent(OpenCodeGo(cfg), _build_tools(sonarr, cfg), problems)
     except (requests.RequestException, RuntimeError, KeyError, IndexError, ValueError) as exc:

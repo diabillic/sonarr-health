@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from sonarr_agent.config import Config
+from sonarr_agent.config import Config, SonarrInstance, parse_instances, slugify
 from sonarr_agent.escalate import _build_tools, _redact, escalate, run_agent
 from sonarr_agent.importlists import BACKDATED_EXPIRY, check_import_lists, parse_dt
 from sonarr_agent.queue import check_queue
@@ -1094,3 +1094,604 @@ def test_deploy_workflows_render_announce(path):
         sync = wf.split("sync-public:", 1)[1]
         assert "ANNOUNCE_WEBHOOK_URL" in re.search(r"CANARY_VARS: (.*)", sync).group(1).split()
         assert "ANNOUNCE_WEBHOOK_URL: ${{ secrets.ANNOUNCE_WEBHOOK_URL }}" in sync
+
+
+def test_config_parses_multi_instance_env(monkeypatch, tmp_path):
+    monkeypatch.delenv("SONARR_URL", raising=False)
+    monkeypatch.delenv("SONARR_API_KEY", raising=False)
+    monkeypatch.delenv("SONARR_PUBLIC_URL", raising=False)
+    monkeypatch.setenv("STATE_PATH", str(tmp_path / "state.json"))
+    monkeypatch.setenv(
+        "SONARR_INSTANCES",
+        "\n".join([
+            "Main TV | http://sonarr-main:8989/ | KEY1 | https://tv.example.invalid/",
+            "Anime | http://sonarr-anime:8990/ | KEY2 | | Anime ; Kids TV | https://kids.example.invalid:8991/ | KEY3",
+        ]),
+    )
+    cfg = Config.from_env()
+    assert len(cfg.instances) == 3
+    assert cfg.instances == [
+        SonarrInstance(
+            name="Main TV",
+            slug="main-tv",
+            url="http://sonarr-main:8989",
+            api_key="KEY1",
+            public_url="https://tv.example.invalid",
+            announce_tag="",
+        ),
+        SonarrInstance(
+            name="Anime",
+            slug="anime",
+            url="http://sonarr-anime:8990",
+            api_key="KEY2",
+            public_url="",
+            announce_tag="Anime",
+        ),
+        SonarrInstance(
+            name="Kids TV",
+            slug="kids-tv",
+            url="https://kids.example.invalid:8991",
+            api_key="KEY3",
+            public_url="",
+            announce_tag="",
+        ),
+    ]
+    assert cfg.instances[0].link_base == "https://tv.example.invalid"
+    assert cfg.instances[1].link_base == "http://sonarr-anime:8990"
+    assert cfg.instances[2].link_base == "https://kids.example.invalid:8991"
+    assert (cfg.sonarr_url, cfg.sonarr_api_key, cfg.sonarr_public_url) == (
+        "http://sonarr-main:8989",
+        "KEY1",
+        "https://tv.example.invalid",
+    )
+    assert cfg.instance_state_path("main-tv", 0) == str(tmp_path / "state.json")
+    assert cfg.instance_state_path("anime", 1) == str(tmp_path / "state-anime.json")
+    assert cfg.instance_announce_path("main-tv", 0) == str(tmp_path / "announce.json")
+    assert cfg.instance_announce_path("anime", 1) == str(tmp_path / "announce-anime.json")
+
+    direct = Config(instances=[cfg.instances[1]])
+    assert (direct.sonarr_url, direct.sonarr_api_key, direct.sonarr_public_url) == (
+        "http://sonarr-anime:8990",
+        "KEY2",
+        "",
+    )
+
+
+def test_config_instances_placeholder_falls_back_to_legacy(monkeypatch):
+    monkeypatch.setenv("SONARR_INSTANCES", "REPLACE_ME")
+    monkeypatch.setenv("SONARR_URL", "http://sonarr:8989/")
+    monkeypatch.setenv("SONARR_API_KEY", "legacy-key")
+    monkeypatch.setenv("SONARR_PUBLIC_URL", "https://tv.example.invalid/")
+    cfg = Config.from_env()
+    assert cfg.instances == [
+        SonarrInstance(
+            name="Sonarr",
+            slug="sonarr",
+            url="http://sonarr:8989",
+            api_key="legacy-key",
+            public_url="https://tv.example.invalid",
+        )
+    ]
+    assert (cfg.sonarr_url, cfg.sonarr_api_key, cfg.sonarr_public_url) == (
+        "http://sonarr:8989",
+        "legacy-key",
+        "https://tv.example.invalid",
+    )
+
+    monkeypatch.setenv("SONARR_INSTANCES", "UNSET; \n REPLACE_ME")
+    cfg2 = Config.from_env()
+    assert len(cfg2.instances) == 1 and cfg2.instances[0].slug == "sonarr"
+
+    monkeypatch.delenv("SONARR_URL")
+    monkeypatch.delenv("SONARR_API_KEY")
+    with pytest.raises(SystemExit):
+        Config.from_env()
+
+
+def test_config_instances_validation_never_leaks_api_key():
+    secret = "SUPER_SECRET_KEY_VALUE_12345"
+    bad_inputs = [
+        f"OnlyTwo | {secret}",
+        f"TooMany | http://sonarr:8989 | {secret} | https://tv.example.invalid | Tag | Extra",
+        f"BadUrl | ftp://sonarr:8989 | {secret}",
+        f"BadPublic | http://sonarr:8989 | {secret} | ftp://tv.example.invalid",
+        f"MissingKey | http://sonarr:8989 | ",
+        f" | http://sonarr:8989 | {secret}",
+        f"Anime | http://sonarr:8989 | {secret}\nanime! | http://sonarr2:8990 | {secret}2",
+    ]
+    for raw in bad_inputs:
+        with pytest.raises(SystemExit) as excinfo:
+            parse_instances(raw)
+        assert secret not in str(excinfo.value)
+
+    assert slugify("  My Sonarr (4K)! ") == "my-sonarr-4k"
+    with pytest.raises(SystemExit):
+        slugify("!!!")
+
+
+def test_notifier_uses_custom_author_and_agent_id(tmp_path, monkeypatch):
+    from sonarr_agent import notify
+    from sonarr_agent.findings import Finding
+
+    pushed, sent_msgs = [], []
+    st = State(str(tmp_path / "s.json"))
+    n = notify.Notifier(
+        [], 12, st,
+        bot_url="http://bot:8766/alert", bot_token="t",
+        author="Sonarr agent (Anime)", agent_id="sonarr-anime",
+    )
+    n.outbox = type("O", (), {"send": lambda s, msg: sent_msgs.append(msg) or True, "__len__": lambda s: 1})()
+
+    monkeypatch.setattr(notify, "push_alert", lambda *a: pushed.append(a) or True)
+    n.send([Finding("k1", "broken", "error")])
+    assert len(pushed) == 1
+    assert pushed[0][2] == "sonarr-anime"
+    assert sent_msgs == []
+
+    monkeypatch.setattr(notify, "push_alert", lambda *a: False)
+    n.send([Finding("k2", "also broken", "error")])
+    assert len(sent_msgs) == 1
+    assert sent_msgs[0].author == "Sonarr agent (Anime)"
+
+
+def test_escalate_includes_instance_name_in_prompt(tmp_path, monkeypatch):
+    from sonarr_agent import escalate as esc
+    from sonarr_agent.findings import Finding
+
+    c = cfg(tmp_path, opencode_api_key="k")
+    st = State(c.state_path)
+    captured = []
+    monkeypatch.setattr(esc, "OpenCodeGo", lambda c: None)
+    monkeypatch.setattr(esc, "run_agent", lambda client, tools, problems: captured.append(problems) or "diagnosis")
+
+    assert esc.escalate(object(), st, c, [Finding("k1", "x", escalate=True)], instance_name="Anime") == "diagnosis"
+    assert len(captured) == 1
+    assert captured[0].startswith("Instance: Anime\n")
+
+    assert esc.escalate(object(), st, c, [Finding("k2", "y", escalate=True)]) == "diagnosis"
+    assert len(captured) == 2
+    assert "Instance:" not in captured[1]
+
+
+def test_tagged_webhook_prefixes_post_and_edit_without_mutating_or_doubling():
+    from sonarr_agent.__main__ import _TaggedWebhook
+
+    calls = []
+
+    class FakeWebhook:
+        url = HOOK
+        problem = ""
+
+        def post(self, payload):
+            calls.append(("post", None, payload))
+            return "msg-42"
+
+        def edit(self, message_id, payload):
+            calls.append(("edit", message_id, payload))
+
+    wh = _TaggedWebhook(FakeWebhook(), "  Anime  ")
+    assert wh.url == HOOK and wh.problem == "" and wh.tag == "Anime"
+
+    payload = {
+        "username": "Release Bot",
+        "embeds": [
+            {"author": {"name": "Grabbed", "icon_url": "https://example.invalid/icon.png"}, "title": "Show"},
+            {"author": {"name": ""}, "title": "Blank author"},
+            {"title": "No author"},
+        ],
+    }
+    orig_snapshot = copy.deepcopy(payload)
+
+    msg_id = wh.post(payload)
+    assert msg_id == "msg-42"
+    assert payload == orig_snapshot  # caller's payload must never be mutated
+    posted = calls[0][2]
+    assert posted["embeds"][0]["author"] == {"name": "[Anime] Grabbed", "icon_url": "https://example.invalid/icon.png"}
+    assert posted["embeds"][1]["author"] == {"name": ""}
+    assert "author" not in posted["embeds"][2]
+
+    already_tagged = {"embeds": [{"author": {"name": "[Anime] New episode available"}}]}
+    wh.edit("msg-42", already_tagged)
+    assert calls[1][0] == "edit" and calls[1][1] == "msg-42"
+    assert calls[1][2]["embeds"][0]["author"]["name"] == "[Anime] New episode available"
+
+    fresh_edit = {"embeds": [{"author": {"name": "Download failed"}}]}
+    wh.edit("msg-42", fresh_edit)
+    assert calls[2][2]["embeds"][0]["author"]["name"] == "[Anime] Download failed"
+    assert fresh_edit["embeds"][0]["author"]["name"] == "Download failed"
+
+
+def test_multi_announcer_isolates_instance_failures():
+    from sonarr_agent.__main__ import _MultiAnnouncer
+
+    events = []
+
+    class FailingAnnouncer:
+        name = "Release Bot"
+
+        def __init__(self):
+            self.beat = None
+
+        def poll(self, now=None):
+            raise RuntimeError("boom poll")
+
+        def check_library(self, now=None):
+            raise ValueError("boom library")
+
+    class HealthyAnnouncer:
+        name = "Release Bot"
+
+        def __init__(self):
+            self.beat = None
+
+        def poll(self, now=None):
+            events.append(("poll", now))
+            return 3
+
+        def check_library(self, now=None):
+            events.append(("library", now))
+            return 2
+
+    a1, a2 = FailingAnnouncer(), HealthyAnnouncer()
+    multi = _MultiAnnouncer([a1, a2])
+    cb = lambda: events.append(("beat", None))
+    multi.beat = cb
+    assert multi.beat is cb and a1.beat is cb and a2.beat is cb
+
+    assert multi.poll(100.0) == 3
+    assert multi.check_library(200.0) == 2
+    assert events == [("poll", 100.0), ("library", 200.0)]
+
+
+def test_make_announcer_for_secondary_tagged_instance(tmp_path, monkeypatch):
+    from sonarr_agent import notice
+    from sonarr_agent.__main__ import _TaggedWebhook, make_announcer
+
+    alerts = []
+
+    class RecordingOutbox:
+        def __init__(self, urls):
+            self.urls = urls
+
+        def send(self, msg):
+            alerts.append((self.urls, msg))
+            return True
+
+    monkeypatch.setattr("sonarr_agent.__main__.Outbox", RecordingOutbox)
+
+    c = Config(
+        instances=[
+            SonarrInstance("Main TV", "main-tv", "http://sonarr-main:8989", "k1", "https://tv.example.invalid/"),
+            SonarrInstance("Anime", "anime", "http://sonarr-anime:8990", "k2", "", "Anime"),
+        ],
+        state_path=str(tmp_path / "state.json"),
+        notify_urls=["ntfy://ntfy.local/alerts"],
+        announce_webhook_url=HOOK,
+    )
+
+    a0 = make_announcer(c, client=object(), instance=c.instances[0], index=0)
+    assert a0.path == str(tmp_path / "announce.json")
+    assert a0.public_url == "https://tv.example.invalid"
+    assert not isinstance(a0.webhook, _TaggedWebhook)
+    assert a0.webhook.url == HOOK
+    a0.alert("warning", "disk full")
+    assert alerts[-1][1].author == "Sonarr (Main TV) #announce"
+
+    a1 = make_announcer(c, client=object(), instance=c.instances[1], index=1)
+    assert a1.path == str(tmp_path / "announce-anime.json")
+    assert a1.public_url == ""
+    assert isinstance(a1.webhook, _TaggedWebhook)
+    assert a1.webhook.tag == "Anime" and a1.webhook.url == HOOK
+    a1.alert("error", "webhook gone")
+    assert alerts[-1][1].author == "Sonarr (Anime) #announce"
+
+    # Primary explicitly named "Sonarr" keeps the unsuffixed author label
+    c_default_name = Config(
+        instances=[SonarrInstance("Sonarr", "sonarr", "http://sonarr:8989", "k1")],
+        state_path=str(tmp_path / "state2.json"),
+        announce_webhook_url=HOOK,
+    )
+    a_primary = make_announcer(c_default_name, client=object(), instance=c_default_name.instances[0], index=0)
+    a_primary.alert("info", "ok")
+    assert alerts[-1][1].author == "Sonarr #announce"
+
+
+def test_bus_tools_multi_instance_routing_and_single_instance_compat(tmp_path):
+    import io
+    from sonarr_agent.__main__ import ACTION_TOOLS, bus_tools
+    from sonarr_agent.bus import Approvals, Runtime, make_handler
+
+    # Single-instance compatibility: no "instance" property added
+    single_cfg = cfg(tmp_path)
+    single_tools = {t.name: t for t in bus_tools(single_cfg, Runtime("sonarr"))}
+    assert "instance" not in single_tools["get_queue"].input_schema["properties"]
+    assert "instance" not in single_tools["remove_queue_item"].input_schema["properties"]
+
+    # Multi-instance routing
+    s_main = FakeSonarr(queue=[q(1, "dl-main")])
+    s_anime = FakeSonarr(queue=[q(2, "dl-anime")])
+    s_main.health = lambda: [{"source": "MainHealth", "type": "warning", "message": "main warn"}]
+    s_anime.health = lambda: [{"source": "AnimeHealth", "type": "error", "message": "anime err"}]
+
+    multi_cfg = Config(
+        instances=[
+            SonarrInstance("Main TV", "main-tv", "http://sonarr-main:8989", "k1"),
+            SonarrInstance("Anime", "anime", "http://sonarr-anime:8990", "k2"),
+        ],
+        state_path=str(tmp_path / "state.json"),
+        dry_run=False,
+    )
+    tools = {
+        t.name: t
+        for t in bus_tools(multi_cfg, Runtime("sonarr"), clients={"main-tv": s_main, "anime": s_anime})
+    }
+
+    assert "instance" not in tools["agent_status"].input_schema["properties"]
+    assert "instance" not in tools["agent_last_diagnosis"].input_schema["properties"]
+    assert "instance" not in tools["agent_run_check"].input_schema["properties"]
+
+    expected_domain = {
+        "get_health", "get_queue", "get_manual_import_candidates", "get_recent_logs",
+        "get_import_lists", "get_paths_and_storage", "remove_queue_item", "import_files", "run_command",
+    }
+    for name in expected_domain:
+        sch = tools[name].input_schema
+        assert sch["properties"]["instance"] == {
+            "type": "string",
+            "enum": ["main-tv", "anime"],
+            "description": "Sonarr instance to query (default: main-tv).",
+        }
+        assert "instance" not in sch["required"]
+        assert tools[name].read_only is (name not in ACTION_TOOLS)
+
+    # Default routes to first instance; explicit instance routes to target
+    default_q = json.loads(tools["get_queue"].fn())
+    assert [r["downloadId"] for r in default_q] == ["dl-main"]
+
+    none_q = json.loads(tools["get_queue"].fn(instance=None))
+    assert [r["downloadId"] for r in none_q] == ["dl-main"]
+
+    anime_q = json.loads(tools["get_queue"].fn(instance="anime"))
+    assert [r["downloadId"] for r in anime_q] == ["dl-anime"]
+
+    res_act = tools["remove_queue_item"].fn(queue_id=9, blocklist=True, search_again=False, instance="anime")
+    assert res_act.startswith("Done:")
+    assert s_main.calls == []
+    assert s_anime.calls == [("remove", 9, {"remove_from_client": True, "blocklist": True, "skip_redownload": True})]
+
+    err = tools["get_queue"].fn(instance="unknown-slug")
+    assert err == "Error: unknown instance 'unknown-slug' (valid: main-tv, anime)"
+
+    # Verify via MCP JSON-RPC handler (without loopback socket)
+    class _Buf(io.BytesIO):
+        def close(self):
+            pass
+
+    class FakeSock:
+        def __init__(self, raw: bytes):
+            self._r = io.BytesIO(raw)
+            self._w = _Buf()
+
+        def settimeout(self, t):
+            pass
+
+        def makefile(self, mode, *a, **kw):
+            return self._r if "r" in mode else self._w
+
+        def sendall(self, data):
+            self._w.write(data)
+
+    handler = make_handler("tok", tools, "sonarr-agent", "1.0", Approvals("sonarr", []))
+    body = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "get_health", "arguments": {"instance": "anime"}},
+    }).encode("utf-8")
+    req = (
+        f"POST /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+        f"Authorization: Bearer tok\r\nContent-Length: {len(body)}\r\n\r\n"
+    ).encode("utf-8") + body
+    sock = FakeSock(req)
+    handler(sock, ("127.0.0.1", 12345), None)
+    resp_json = json.loads(sock._w.getvalue().decode("utf-8").partition("\r\n\r\n")[2])
+    assert resp_json["result"]["isError"] is False
+    assert "AnimeHealth" in resp_json["result"]["content"][0]["text"]
+
+
+def test_multi_instance_cycle_and_runtime_snapshot(tmp_path, monkeypatch):
+    import requests
+    from sonarr_agent import __main__ as main_mod
+    from sonarr_agent.bus import Runtime
+    from sonarr_agent.findings import Finding
+
+    secret_1 = "SECRET_API_KEY_ONE_999"
+    secret_2 = "SECRET_API_KEY_TWO_888"
+
+    c = Config(
+        instances=[
+            SonarrInstance("Main TV", "main-tv", "http://sonarr-main:8989", secret_1),
+            SonarrInstance("Anime", "anime", "http://sonarr-anime:8990", secret_2),
+        ],
+        state_path=str(tmp_path / "state.json"),
+        dry_run=False,
+    )
+
+    class DownClient(FakeSonarr):
+        def status(self):
+            raise requests.ConnectionError("refused")
+
+    class HealthyClient(FakeSonarr):
+        def status(self):
+            return {"version": "4.0"}
+
+        def health(self):
+            return [{"source": "IndexerStatusCheck", "type": "error", "message": "anime indexer down"}]
+
+    clients = {
+        "http://sonarr-main:8989": DownClient(),
+        "http://sonarr-anime:8990": HealthyClient(),
+    }
+    runners = main_mod.build_runners(c, client_factory=lambda url, key: clients[url])
+    assert len(runners) == 2
+    assert runners[0].state.path == str(tmp_path / "state.json")
+    assert runners[1].state.path == str(tmp_path / "state-anime.json")
+    assert runners[0].notifier.author == "Sonarr agent (Main TV)" and runners[0].notifier.agent_id == "sonarr"
+    assert runners[1].notifier.author == "Sonarr agent (Anime)" and runners[1].notifier.agent_id == "sonarr-anime"
+
+    # Single-instance runner keeps default author & agent_id
+    single_runners = main_mod.build_runners(
+        Config(instances=[SonarrInstance("Anime", "anime", "http://sonarr-anime:8990", secret_2)], state_path=str(tmp_path / "s1.json")),
+        client_factory=lambda url, key: HealthyClient(),
+    )
+    assert single_runners[0].notifier.author == "Sonarr agent" and single_runners[0].notifier.agent_id == "sonarr"
+
+    escalations = []
+    monkeypatch.setattr(
+        main_mod,
+        "escalate",
+        lambda sonarr, state, cfg, findings, instance_name="": escalations.append((instance_name, [f.key for f in findings])) or (
+            "Check anime indexer" if findings else None
+        ),
+    )
+
+    rt = Runtime("sonarr", revision="abcdef1234567890")
+    all_findings = main_mod.run_all_cycles(c, runners, rt)
+    # Main TV returned [] (down, logged/notified/recorded), Anime returned 1 finding
+    assert len(all_findings) == 1 and all_findings[0].key.startswith("health:IndexerStatusCheck")
+    assert escalations == [("Anime", [all_findings[0].key])]
+
+    snap = rt.snapshot()
+    assert snap["agent"] == "sonarr" and snap["revision"] == "abcdef123456"
+    assert snap["lastCycleSecondsAgo"] is not None
+    assert [f["instance"] for f in snap["openFindings"]] == ["main-tv", "anime"]
+    assert snap["openFindings"][0]["summary"] == "Main TV is unreachable at http://sonarr-main:8989: refused"
+    assert secret_1 not in json.dumps(snap) and secret_2 not in json.dumps(snap)
+    assert set(snap["instances"]) == {"main-tv", "anime"}
+    assert snap["instances"]["main-tv"]["openFindings"][0]["key"] == "sonarr:down"
+    assert snap["instances"]["anime"]["openFindings"][0]["key"] == all_findings[0].key
+
+    diag = rt.diagnosis()
+    assert diag["diagnosis"] == "Check anime indexer" and diag["secondsAgo"] is not None
+    assert diag["instances"]["main-tv"] == {"diagnosis": None, "secondsAgo": None}
+    assert diag["instances"]["anime"]["diagnosis"] == "Check anime indexer"
+    assert diag["instances"]["anime"]["secondsAgo"] is not None
+
+    # A subsequent record with diagnosis=None preserves prior diagnosis for that instance
+    rt.record([], None, instance="anime")
+    diag_after = rt.diagnosis()
+    assert diag_after["instances"]["anime"]["diagnosis"] == "Check anime indexer"
+
+    # Unhandled crash in one runner must not prevent subsequent runners from executing
+    class CrashingClient(HealthyClient):
+        def status(self):
+            raise RuntimeError("unexpected crash")
+
+    runners[0].sonarr = CrashingClient()
+    escalations.clear()
+    res_after_crash = main_mod.run_all_cycles(c, runners, rt)
+    assert len(res_after_crash) == 1 and escalations == [("Anime", [all_findings[0].key])]
+
+    # Single-instance Runtime.record backwards compatibility (no "instances" key)
+    rt_single = Runtime("sonarr")
+    rt_single.record([Finding("k", "broken")], "fix it")
+    assert "instances" not in rt_single.snapshot()
+    assert "instances" not in rt_single.diagnosis()
+    assert "instance" not in rt_single.snapshot()["openFindings"][0]
+
+
+def test_main_once_runs_all_instances_without_logging_secrets(tmp_path, monkeypatch, caplog):
+    import logging
+    import sys
+    from sonarr_agent import __main__ as main_mod
+
+    secret_1 = "SECRET_MAIN_API_KEY_111"
+    secret_2 = "SECRET_ANIME_API_KEY_222"
+    seen_urls = []
+
+    class StubSonarr(FakeSonarr):
+        def __init__(self, url, api_key):
+            super().__init__()
+            seen_urls.append((url, api_key))
+
+        def status(self):
+            return {"version": "4.0"}
+
+        def health(self):
+            return []
+
+    monkeypatch.setenv(
+        "SONARR_INSTANCES",
+        f"Main TV | http://sonarr-main:8989 | {secret_1}; Anime | http://sonarr-anime:8990 | {secret_2}",
+    )
+    monkeypatch.setenv("STATE_PATH", str(tmp_path / "state.json"))
+    monkeypatch.setenv("HEALTH_DIR", str(tmp_path / "health"))
+    monkeypatch.setenv("DRY_RUN", "true")
+    monkeypatch.delenv("ANNOUNCE_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("AGENT_BUS_TOKEN", raising=False)
+    monkeypatch.setattr(main_mod, "Sonarr", StubSonarr)
+    monkeypatch.setattr(sys, "argv", ["sonarr_agent", "--once"])
+
+    with caplog.at_level(logging.INFO):
+        main_mod.main()
+
+    assert [u for u, _ in seen_urls] == ["http://sonarr-main:8989", "http://sonarr-anime:8990"]
+    assert "Starting: 2 instance(s)" in caplog.text
+    assert "main-tv=http://sonarr-main:8989" in caplog.text
+    assert "anime=http://sonarr-anime:8990" in caplog.text
+    assert secret_1 not in caplog.text
+    assert secret_2 not in caplog.text
+
+
+@pytest.mark.parametrize("path", [".github/workflows/deploy.yml", ".public/overlay/.github/workflows/deploy.yml"])
+def test_deploy_workflows_render_sonarr_instances(path):
+    import pathlib
+    import re
+
+    wf_path = pathlib.Path(__file__).resolve().parent.parent / path
+    if not wf_path.exists():
+        pytest.skip(f"{path} is not present (e.g. in public mirror)")
+    wf = wf_path.read_text(encoding="utf-8")
+    step = wf.split("- name: Render agent.env", 1)[1].split("- name:", 1)[0]
+    env_block, run_block = step.split("run: |", 1)
+    given = set(re.findall(r"^\s+([A-Z_]+): \$\{\{ (?:vars|secrets)\.", env_block, re.M))
+    written = set(re.findall(r"[A-Z_]+", re.search(r"for v in (.*?); do", run_block, re.S).group(1)))
+    assert "SONARR_INSTANCES" in given
+    assert "SONARR_INSTANCES" in written
+    assert given <= written
+    assert "SONARR_INSTANCES=$(printf '%s' \"$SONARR_INSTANCES\" | tr '\\r\\n' ';;')" in run_block
+    assert "REPLACE_ME" in run_block and "UNSET" in run_block
+    if "sync-public" in wf:
+        sync = wf.split("sync-public:", 1)[1]
+        assert "SONARR_INSTANCES: ${{ secrets.SONARR_INSTANCES }}" in sync
+        assert "SONARR_INSTANCES" in re.search(r"CANARY_VARS: (.*)", sync).group(1).split()
+        assert "SONARR_INSTANCES" in re.search(r"CANARY_SPLIT_VARS: (.*)", sync).group(1).split()
+
+
+def test_public_scan_splits_pipe_and_semicolon_canaries(monkeypatch):
+    import importlib.util
+    import pathlib
+
+    scan_path = pathlib.Path(__file__).resolve().parent.parent / ".public" / "scan.py"
+    if not scan_path.exists():
+        pytest.skip(".public/scan.py is not present (e.g. in public mirror)")
+    spec = importlib.util.spec_from_file_location("public_scan", scan_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setenv("CANARY_VARS", "SONARR_INSTANCES")
+    monkeypatch.setenv("CANARY_SPLIT_VARS", "SONARR_INSTANCES")
+    monkeypatch.setenv(
+        "SONARR_INSTANCES",
+        "Sonarr | http://sonarr.internal:8989 | secretkey1234567890;Anime | http://anime.internal:8990 | otherkey1234567890 | Anime",
+    )
+    vals = {val for name, val in mod.canaries() if name == "SONARR_INSTANCES"}
+    assert "http://sonarr.internal:8989" in vals
+    assert "http://anime.internal:8990" in vals
+    assert "secretkey1234567890" in vals
+    assert "otherkey1234567890" in vals
+    assert "Sonarr" not in vals
+    assert "Anime" not in vals
+
+
+

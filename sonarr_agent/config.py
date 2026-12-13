@@ -3,7 +3,97 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
+
+
+_PLACEHOLDERS = {"REPLACE_ME", "UNSET"}
+_HTTP_SCHEMES = ("http://", "https://")
+
+
+@dataclass(frozen=True)
+class SonarrInstance:
+    """Configuration for a single Sonarr instance."""
+
+    name: str
+    slug: str
+    url: str
+    api_key: str
+    public_url: str = ""
+    announce_tag: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "url", self.url.rstrip("/"))
+        object.__setattr__(self, "public_url", self.public_url.rstrip("/"))
+
+    @property
+    def link_base(self) -> str:
+        return (self.public_url or self.url).rstrip("/")
+
+
+def slugify(name: str) -> str:
+    """Return a URL/filename-safe slug for an instance name."""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    if not slug:
+        raise SystemExit("Instance name must contain at least one alphanumeric character")
+    return slug
+
+
+def parse_instances(raw: str) -> list[SonarrInstance]:
+    """Parse SONARR_INSTANCES entries without leaking API keys in errors."""
+    entries = [
+        e.strip()
+        for e in re.split(r"[\r\n;]+", raw)
+        if e.strip() and e.strip() not in _PLACEHOLDERS
+    ]
+    instances: list[SonarrInstance] = []
+    seen_slugs: set[str] = set()
+    for idx, entry in enumerate(entries, 1):
+        parts = [p.strip() for p in entry.split("|")]
+        if not (3 <= len(parts) <= 5):
+            raise SystemExit(
+                f"SONARR_INSTANCES entry {idx} must have 3 to 5 pipe-delimited fields"
+            )
+        name, url, api_key = parts[0], parts[1], parts[2]
+        public_url = parts[3] if len(parts) >= 4 else ""
+        announce_tag = parts[4] if len(parts) >= 5 else ""
+
+        if not name:
+            raise SystemExit(f"SONARR_INSTANCES entry {idx} is missing a name")
+        if not url.startswith(_HTTP_SCHEMES):
+            raise SystemExit(
+                f"SONARR_INSTANCES entry {idx} url must start with http:// or https://"
+            )
+        if not api_key:
+            raise SystemExit(f"SONARR_INSTANCES entry {idx} is missing an api_key")
+        if public_url and not public_url.startswith(_HTTP_SCHEMES):
+            raise SystemExit(
+                f"SONARR_INSTANCES entry {idx} public_url must start with http:// or https://"
+            )
+
+        try:
+            slug = slugify(name)
+        except SystemExit:
+            raise SystemExit(
+                f"SONARR_INSTANCES entry {idx} name must contain at least one alphanumeric character"
+            )
+        if slug in seen_slugs:
+            raise SystemExit(
+                f"SONARR_INSTANCES entry {idx} duplicates an earlier instance slug ({slug!r})"
+            )
+        seen_slugs.add(slug)
+
+        instances.append(
+            SonarrInstance(
+                name=name,
+                slug=slug,
+                url=url.rstrip("/"),
+                api_key=api_key,
+                public_url=public_url.rstrip("/"),
+                announce_tag=announce_tag,
+            )
+        )
+    return instances
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -25,10 +115,11 @@ def _list(name: str, default: str = "") -> list[str]:
 
 @dataclass
 class Config:
-    sonarr_url: str
-    sonarr_api_key: str
+    sonarr_url: str = ""
+    sonarr_api_key: str = ""
     # URL used in notification links; defaults to sonarr_url (often a container hostname).
     sonarr_public_url: str = ""
+    instances: list[SonarrInstance] = field(default_factory=list)
 
     interval_minutes: int = 10
     dry_run: bool = True
@@ -69,6 +160,34 @@ class Config:
     announce_max_age_hours: int = 24
     announce_name: str = ""  # who posts; empty = by agent ("Sonarr", "Sonarr Anime", ...)
 
+    def __post_init__(self) -> None:
+        if not self.instances and self.sonarr_url:
+            self.instances = [
+                SonarrInstance(
+                    name="Sonarr",
+                    slug="sonarr",
+                    url=self.sonarr_url.rstrip("/"),
+                    api_key=self.sonarr_api_key,
+                    public_url=self.sonarr_public_url.rstrip("/"),
+                )
+            ]
+        elif self.instances and not self.sonarr_url:
+            primary = self.instances[0]
+            self.sonarr_url = primary.url
+            self.sonarr_api_key = primary.api_key
+            self.sonarr_public_url = primary.public_url
+
+    def instance_state_path(self, slug: str, index: int) -> str:
+        """Return state file path for instance index (index 0 uses self.state_path)."""
+        if index == 0:
+            return self.state_path
+        return os.path.join(os.path.dirname(self.state_path) or ".", f"state-{slug}.json")
+
+    def instance_announce_path(self, slug: str, index: int) -> str:
+        """Return announce cursor path for instance index."""
+        filename = "announce.json" if index == 0 else f"announce-{slug}.json"
+        return os.path.join(os.path.dirname(self.state_path) or ".", filename)
+
     @property
     def escalation_enabled(self) -> bool:
         return bool(self.opencode_api_key)
@@ -79,14 +198,28 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        url = os.environ.get("SONARR_URL", "").strip()
-        key = os.environ.get("SONARR_API_KEY", "").strip()
-        if not url or not key:
-            raise SystemExit("SONARR_URL and SONARR_API_KEY are required")
+        instances = parse_instances(os.environ.get("SONARR_INSTANCES", ""))
+        if not instances:
+            url = os.environ.get("SONARR_URL", "").strip()
+            key = os.environ.get("SONARR_API_KEY", "").strip()
+            if not url or not key:
+                raise SystemExit("SONARR_INSTANCES (or SONARR_URL and SONARR_API_KEY) is required")
+            public_url = os.environ.get("SONARR_PUBLIC_URL", "").strip()
+            instances = [
+                SonarrInstance(
+                    name="Sonarr",
+                    slug="sonarr",
+                    url=url.rstrip("/"),
+                    api_key=key,
+                    public_url=public_url.rstrip("/"),
+                )
+            ]
+        primary = instances[0]
         return cls(
-            sonarr_url=url.rstrip("/"),
-            sonarr_api_key=key,
-            sonarr_public_url=os.environ.get("SONARR_PUBLIC_URL", "").strip(),
+            sonarr_url=primary.url,
+            sonarr_api_key=primary.api_key,
+            sonarr_public_url=primary.public_url,
+            instances=instances,
             interval_minutes=_int("INTERVAL_MINUTES", 10),
             dry_run=_bool("DRY_RUN", True),
             state_path=os.environ.get("STATE_PATH", "/data/state.json"),

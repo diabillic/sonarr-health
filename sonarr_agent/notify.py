@@ -16,11 +16,12 @@ AUTHOR = "Sonarr agent"
 
 class Notifier:
     def __init__(self, urls: list[str], renotify_hours: int, state: State, dry_run: bool = False,
-                 bot_url: str = "", bot_token: str = ""):
+                 bot_url: str = "", bot_token: str = "", author: str = AUTHOR, agent_id: str = "sonarr"):
         self.renotify_hours = renotify_hours
         self.state = state
         self.dry_run = dry_run  # dry-run "would fix" lines repeat each cycle, so dedupe them too
         self.bot_url, self.bot_token = bot_url, bot_token  # Discord bot first, Apprise as fallback
+        self.author, self.agent_id = author, agent_id
         self.outbox = Outbox(urls)
         # From a digest that wasn't delivered: fixes and the diagnosis, which no later cycle finds again.
         # Open issues come back by themselves.
@@ -40,12 +41,12 @@ class Notifier:
         if not fresh and not diagnosis:
             return
 
-        msg = digest(AUTHOR, fresh, diagnosis=diagnosis,
+        msg = digest(self.author, fresh, diagnosis=diagnosis,
                      footer="Dry run: nothing is changed" if self.dry_run else "",
                      fixed_heading="🧪 Would fix (dry run)" if self.dry_run else "✅ Fixed")
         body = msg.markdown()
         log.info("%s\n%s", msg.title, body)
-        bot_ok = bool(self.bot_url and push_alert(self.bot_url, self.bot_token, "sonarr", msg.title, body, fresh,
+        bot_ok = bool(self.bot_url and push_alert(self.bot_url, self.bot_token, self.agent_id, msg.title, body, fresh,
                                                      diagnosis))
         if bot_ok:
             delivered = True

@@ -1,6 +1,6 @@
 # sonarr-health-agent
 
-A small service that watches a Sonarr v4 or v5 instance (SABnzbd + Trakt lists), fixes the
+A small service that watches one or more Sonarr v4 or v5 instances (SABnzbd + Trakt lists), fixes the
 routine breakages itself, and hands anything unusual to an LLM (via OpenCode Go) for a
 diagnosis that lands in your notifications. Runs as a systemd service in a Proxmox LXC, deployed by GitHub
 Actions on a self-hosted runner in a second LXC.
@@ -84,7 +84,9 @@ and nothing in Sonarr needs configuring.
     at start);
   - Discord rejects a post, for example over a `SONARR_PUBLIC_URL` without `https://`. The alert gives
     Discord's reason.
-- **Its state** lives in `announce.json` beside `state.json`.
+- **Its state** lives in `announce.json` beside `state.json` (with `announce-<slug>.json` for each
+  additional instance in `SONARR_INSTANCES`). When an instance includes the optional `announce_tag`
+  field (e.g. `Anime`), its `#announce` embed headers are prefixed with `[Anime]`.
 
 To set it up:
 1. Create a webhook in the channel (Channel settings → Integrations → Webhooks).
@@ -166,7 +168,8 @@ required value is missing. Every setting is also documented in `.env.example`.
 
 | Secret | Required | Expected value |
 |---|---|---|
-| `SONARR_API_KEY` | **yes** | Sonarr's API key: Sonarr → Settings → General → Security → API Key. A 32-character hex string, e.g. `0123456789abcdef0123456789abcdef`. |
+| `SONARR_INSTANCES` | **yes** (or legacy vars) | One or more instances, one per line or `;`-separated: `Name \| url \| api_key [\| public_url] [\| announce_tag]`. Example: `Main TV \| http://sonarr:8989 \| 0123456789abcdef0123456789abcdef \| https://tv.example.invalid; Anime \| http://sonarr-anime:8990 \| 0123456789abcdef0123456789abcdef \| \| Anime`. Takes precedence over `SONARR_URL` / `SONARR_API_KEY` unless unset or `REPLACE_ME` / `UNSET`. |
+| `SONARR_API_KEY` | legacy | Sonarr's API key: Sonarr → Settings → General → Security → API Key. A 32-character hex string, e.g. `0123456789abcdef0123456789abcdef`. Required only when `SONARR_INSTANCES` is not configured. |
 | `NOTIFY_URLS` | recommended | One or more [Apprise](https://github.com/caronc/apprise/wiki) URLs, comma separated, e.g. `discord://<webhook_id>/<webhook_token>`, `ntfy://ntfy.sh/<topic>`, `pover://<user_key>@<app_token>`. Without it, findings only go to the agent's log. |
 | `OPENCODE_API_KEY` | optional | An [OpenCode](https://opencode.ai/console) API key on the Go plan. Enables LLM diagnosis; leave unset to run rules only. |
 | `ANNOUNCE_WEBHOOK_URL` | optional | A Discord webhook (`https://discord.com/api/webhooks/<id>/<token>`) for [#announce posts](#announce-posts). Unset: no posts. |
@@ -176,8 +179,8 @@ required value is missing. Every setting is also documented in `.env.example`.
 | Variable | Required | Expected value |
 |---|---|---|
 | `AGENT_HOST` | **yes** | IP or hostname of the agent LXC. `provision.sh` sets it; the deploy job is skipped until it exists. |
-| `SONARR_URL` | **yes** | Sonarr's base URL as reachable **from the agent LXC**, e.g. `http://192.168.1.10:8989`. |
-| `SONARR_PUBLIC_URL` | optional | URL you open in a browser, used for links in notifications. Defaults to `SONARR_URL`. |
+| `SONARR_URL` | legacy | Sonarr's base URL as reachable **from the agent LXC**, e.g. `http://sonarr:8989`. Required only when `SONARR_INSTANCES` is not configured. |
+| `SONARR_PUBLIC_URL` | optional | URL you open in a browser, used for links in notifications (single-instance fallback). Defaults to `SONARR_URL`. |
 | `DRY_RUN` | optional | `true` (default) logs what it would do; set `false` once you trust it. |
 | `LLM_ACTIONS` | optional | `false` (default). `true` lets the model remove/blocklist queue items, import files and run safe commands. |
 | `INTERVAL_MINUTES`, `STALL_MINUTES`, `MASS_STALL_THRESHOLD`, `HEALTH_IGNORE`, `OPENCODE_MODEL`, `OPENCODE_BASE_URL` | optional | Overrides; see `.env.example` for defaults. |
@@ -194,8 +197,9 @@ ssh root@<agent-ip> systemctl status sonarr-agent
 cat /opt/sonarr-agent/app/REVISION                     # deployed commit
 ```
 
-State (stall timers, cooldowns, notification dedupe) is `/var/lib/sonarr-agent/state.json`;
-deleting it just restarts the timers.
+State (stall timers, cooldowns, notification dedupe) is `/var/lib/sonarr-agent/state.json`
+(with `state-<slug>.json` alongside it for each additional instance in `SONARR_INSTANCES`);
+deleting a state file just restarts its timers.
 
 The container has a Docker health check (`python -m sonarr_agent.health`): it turns `unhealthy` when a
 check cycle is more than 15 minutes overdue (`INTERVAL_MINUTES` plus 15) or the agent bus stops
@@ -207,6 +211,9 @@ Optional. When `AGENT_BUS_TOKEN` is set, the agent serves its tools at `http://<
 (Streamable HTTP MCP, bearer token) so an assistant you chat with, for example
 [Hermes Agent](https://hermes-agent.nousresearch.com) on Discord, can answer questions with live
 data: `agent_status`, `agent_last_diagnosis`, `agent_run_check` and the agent's domain tools.
+When multiple instances are configured via `SONARR_INSTANCES`, every domain tool accepts an optional
+`instance` parameter (matching an instance slug, defaulting to the first instance), and
+`agent_status` / `agent_last_diagnosis` also include a per-instance `instances` map.
 
 **Actions always need your approval.** MCP clients generally run any tool their model picks, so
 destructive tools never run unapproved. `APPROVAL_MODE` picks who asks you:

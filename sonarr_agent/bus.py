@@ -76,32 +76,71 @@ class Runtime:
     last_diagnosis_at: float | None = None
     wake: threading.Event = field(default_factory=threading.Event)
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    _instances: dict[str, dict[str, Any]] = field(default_factory=dict)
 
-    def record(self, findings: list, diagnosis: str | None) -> None:
+    def record(self, findings: list, diagnosis: str | None, instance: str | None = None) -> None:
+        now = time.time()
+        items = [
+            {"key": f.key, "severity": f.severity, "summary": f.summary,
+             "resolved": getattr(f, "resolved", False), "escalate": f.escalate}
+            for f in findings
+        ]
         with self._lock:
-            self.last_cycle_at = time.time()
-            self.findings = [
-                {"key": f.key, "severity": f.severity, "summary": f.summary,
-                 "resolved": getattr(f, "resolved", False), "escalate": f.escalate}
-                for f in findings
-            ]
+            self.last_cycle_at = now
             if diagnosis:
-                self.last_diagnosis, self.last_diagnosis_at = diagnosis, time.time()
+                self.last_diagnosis, self.last_diagnosis_at = diagnosis, now
+            if instance is None:
+                self.findings = items
+                return
+            prev = self._instances.get(instance, {})
+            self._instances[instance] = {
+                "lastCycleAt": now,
+                "findings": items,
+                "lastDiagnosis": diagnosis if diagnosis else prev.get("lastDiagnosis"),
+                "lastDiagnosisAt": now if diagnosis else prev.get("lastDiagnosisAt"),
+            }
+            self.findings = [
+                {**item, "instance": slug}
+                for slug, rec in self._instances.items()
+                for item in rec["findings"]
+            ]
 
     def snapshot(self) -> dict:
         with self._lock:
-            return {
+            now = time.time()
+            snap: dict[str, Any] = {
                 "agent": self.agent,
                 "revision": self.revision[:12],
-                "uptimeSeconds": int(time.time() - self.started_at),
-                "lastCycleSecondsAgo": None if self.last_cycle_at is None else int(time.time() - self.last_cycle_at),
+                "uptimeSeconds": int(now - self.started_at),
+                "lastCycleSecondsAgo": None if self.last_cycle_at is None else int(now - self.last_cycle_at),
                 "openFindings": list(self.findings),
             }
+            if self._instances:
+                snap["instances"] = {
+                    slug: {
+                        "lastCycleSecondsAgo": int(now - rec["lastCycleAt"]),
+                        "openFindings": list(rec["findings"]),
+                    }
+                    for slug, rec in self._instances.items()
+                }
+            return snap
 
     def diagnosis(self) -> dict:
         with self._lock:
-            return {"diagnosis": self.last_diagnosis,
-                    "secondsAgo": None if self.last_diagnosis_at is None else int(time.time() - self.last_diagnosis_at)}
+            now = time.time()
+            out: dict[str, Any] = {
+                "diagnosis": self.last_diagnosis,
+                "secondsAgo": None if self.last_diagnosis_at is None else int(now - self.last_diagnosis_at),
+            }
+            if self._instances:
+                out["instances"] = {
+                    slug: {
+                        "diagnosis": rec["lastDiagnosis"],
+                        "secondsAgo": None if rec["lastDiagnosisAt"] is None else int(now - rec["lastDiagnosisAt"]),
+                    }
+                    for slug, rec in self._instances.items()
+                }
+            return out
 
     def request_check(self) -> str:
         self.wake.set()
