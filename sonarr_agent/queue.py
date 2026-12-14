@@ -35,6 +35,15 @@ MISSING_PATH = "does not exist or is not accessible"
 # Download finished with no video files Sonarr can import (empty folder, unextracted, or junk/sample only).
 NO_ELIGIBLE_FILES = "no files found are eligible for import"
 
+# Episode metadata is still TBA/TBD, so Sonarr delays import until the title updates upstream.
+TBA_TITLE_MARKERS = (
+    "episode has a tba title",
+    "episode title is tba",
+    "episode title required",
+    "episode has a tbd title",
+    "episode title is tbd",
+)
+
 
 def _messages(rec: dict) -> list[str]:
     out = [f"{m.get('title', '')}: {', '.join(m.get('messages') or [])}".strip(": ") for m in rec.get("statusMessages") or []]
@@ -43,11 +52,30 @@ def _messages(rec: dict) -> list[str]:
     return out
 
 
+def _is_tba_message(text: str) -> bool:
+    low = text.lower()
+    return any(marker in low for marker in TBA_TITLE_MARKERS)
+
+
+def _series_ids(records: list[dict]) -> list[int]:
+    ids: set[int] = set()
+    for r in records:
+        sid = r.get("seriesId")
+        if sid is None and isinstance(r.get("series"), dict):
+            sid = r["series"].get("id")
+        if type(sid) is int and sid > 0:
+            ids.add(sid)
+    return sorted(ids)
+
+
 class QueueChecker:
     def __init__(self, sonarr: Sonarr, state: State, cfg: Config, health: list[dict], now: datetime):
         self.sonarr, self.state, self.cfg, self.health = sonarr, state, cfg, health
         self.now = now.timestamp()
         self.refresh_sent = False
+        self.refreshed_series: set[int] = set()
+        self._tba_needs_download_refresh = False
+        self._tba_active: set[str] = set()
 
     def run(self) -> list[Finding]:
         groups: dict[str, list[dict]] = {}
@@ -66,6 +94,7 @@ class QueueChecker:
             tstate = rec.get("trackedDownloadState")
             all_msgs = [m.lower() for r in recs for m in _messages(r)]
             has_no_eligible = any(NO_ELIGIBLE_FILES in m for m in all_msgs)
+            has_tba = tstate in ("importBlocked", "importPending") and any(_is_tba_message(m) for m in all_msgs)
             if not has_no_eligible:
                 self.state["first_seen"].pop(f"dl:{dl_id}|no_eligible", None)
             if any(MISSING_PATH in m for m in all_msgs):
@@ -76,8 +105,14 @@ class QueueChecker:
                 f = self._no_eligible_files(dl_id, rec)
                 if f:
                     findings.append(f)
+            elif self.cfg.tba_refresh_minutes > 0 and has_tba:
+                f = self._tba_title(dl_id, recs)
+                if f:
+                    findings.append(f)
             elif tstate == "importBlocked":
-                findings.append(self._blocked(dl_id, rec))
+                f = self._blocked(dl_id, recs)
+                if f:
+                    findings.append(f)
             elif tstate in ("importPending", "importing"):
                 f = self._pending(dl_id, rec, tstate)
                 if f:
@@ -91,12 +126,21 @@ class QueueChecker:
             elif rec.get("status") == "downloadClientUnavailable":
                 pass  # reported via health (DownloadClientStatusCheck)
 
+        for dl_id in live - self._tba_active:
+            self.state["first_seen"].pop(f"dl:{dl_id}|tba", None)
+            self.state["attempts"].pop(f"dl:{dl_id}|tba_refresh", None)
+
+        if self._tba_needs_download_refresh and not self.cfg.dry_run:
+            self.sonarr.command("RefreshMonitoredDownloads")
+            self.refresh_sent = True
+
         findings.extend(self._handle_stalled(stalled))
         return findings
 
     # --- import blocked ---
 
-    def _blocked(self, dl_id: str, rec: dict) -> Finding:
+    def _blocked(self, dl_id: str, recs: list[dict]) -> Finding | None:
+        rec = recs[0]
         title = rec.get("title", dl_id)
         key = f"dl:{dl_id}"
         msgs = _messages(rec)
@@ -129,6 +173,15 @@ class QueueChecker:
             return Finding(key, f"Triggered manual import of {len(importable)} file(s) for '{title}'{note}.", "info", resolved=True)
 
         reasons = sorted({r.get("reason", "") for c in rejected for r in c["rejections"]})
+        if (
+            self.cfg.tba_refresh_minutes > 0
+            and rejected
+            and len(rejected) == len(candidates)
+            and reasons
+            and all(_is_tba_message(reason) for reason in reasons)
+        ):
+            return self._tba_title(dl_id, recs, extra_series_ids=_series_ids(candidates))
+
         discardable = (
             len(rejected) == len(candidates)
             and all(r.get("type") == "permanent" for c in rejected for r in c["rejections"])
@@ -155,6 +208,63 @@ class QueueChecker:
                 ],
             },
         )
+
+    # --- TBA episode title ---
+
+    def _tba_title(self, dl_id: str, recs: list[dict], extra_series_ids: list[int] | None = None) -> Finding | None:
+        self._tba_active.add(dl_id)
+        rec = recs[0]
+        title = rec.get("title", dl_id)
+        key = f"dl:{dl_id}"
+        first_ts = self.state.first_seen(f"dl:{dl_id}|tba", self.now)
+        age_hours = (self.now - first_ts) / 3600
+        refresh_key = f"dl:{dl_id}|tba_refresh"
+        series_ids = sorted(set(_series_ids(recs)) | set(extra_series_ids or ()))
+        first_refresh = refresh_key not in self.state["attempts"]
+        due = not self.state.within("attempts", refresh_key, self.cfg.tba_refresh_minutes / 60, self.now)
+        overdue = self.cfg.tba_escalate_hours > 0 and age_hours >= self.cfg.tba_escalate_hours
+
+        if due:
+            if self.cfg.dry_run:
+                if overdue:
+                    return Finding(
+                        key,
+                        f"'{title}' has been waiting on a TBA episode title for {age_hours:.1f} h.",
+                        escalate=True,
+                        details={"downloadId": dl_id, "queueId": rec["id"], "seriesIds": series_ids, "messages": _messages(rec)},
+                    )
+                return Finding(
+                    key,
+                    f"[dry run] Would refresh series metadata for '{title}' (episode title is TBA; rechecking every {self.cfg.tba_refresh_minutes} min).",
+                    "info",
+                    resolved=True,
+                )
+
+            for sid in series_ids:
+                if sid not in self.refreshed_series:
+                    cmd = self.sonarr.command("RefreshSeries", seriesId=sid)
+                    if isinstance(cmd, dict) and type(cmd.get("id")) is int and cmd["id"] > 0:
+                        self.sonarr.wait_command(cmd["id"], timeout=60.0)
+                    self.refreshed_series.add(sid)
+            self._tba_needs_download_refresh = True
+            self.state.mark("attempts", refresh_key, self.now)
+            if first_refresh and not overdue:
+                return Finding(
+                    key,
+                    f"Refreshed series metadata for '{title}' (episode title is TBA; rechecking every {self.cfg.tba_refresh_minutes} min).",
+                    "info",
+                    resolved=True,
+                )
+            log.info("Refreshed series metadata for '%s' (still TBA after %.1f h)", title, age_hours)
+
+        if overdue:
+            return Finding(
+                key,
+                f"'{title}' has been waiting on a TBA episode title for {age_hours:.1f} h despite periodic metadata refreshes.",
+                escalate=True,
+                details={"downloadId": dl_id, "queueId": rec["id"], "seriesIds": series_ids, "messages": _messages(rec)},
+            )
+        return None
 
     # --- import pending / importing ---
 

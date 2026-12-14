@@ -310,6 +310,169 @@ def test_no_eligible_files_season_pack_removes_once(tmp_path):
     assert f.resolved and len(s.calls) == 1 and s.calls[0][1] == 101
 
 
+def test_tba_title_refreshes_series_then_downloads_and_respects_cooldown(tmp_path):
+    c = cfg(tmp_path, tba_refresh_minutes=60, tba_escalate_hours=48)
+    st = State(c.state_path)
+    msg = [{"title": "Show.S01E05.mkv", "messages": ["Episode has a TBA title and recently aired"]}]
+    s = FakeSonarr(queue=[q(11, "tba1", seriesId=42, status="completed", trackedDownloadState="importBlocked", statusMessages=msg)])
+
+    # First detection: refreshes series metadata, then refreshes monitored downloads, sends one info finding
+    [f] = check_queue(s, st, c, [], NOW)
+    assert f.resolved and not f.escalate and "TBA" in f.summary
+    assert s.calls == [
+        ("command", "RefreshSeries", {"seriesId": 42}),
+        ("command", "RefreshMonitoredDownloads", {}),
+    ]
+
+    # Within 60 min cooldown: silent no-op
+    s.calls.clear()
+    assert check_queue(s, st, c, [], NOW + timedelta(minutes=30)) == []
+    assert s.calls == []
+
+    # After 60 min cooldown: refreshes again silently (no Discord spam)
+    assert check_queue(s, st, c, [], NOW + timedelta(minutes=61)) == []
+    assert s.calls == [
+        ("command", "RefreshSeries", {"seriesId": 42}),
+        ("command", "RefreshMonitoredDownloads", {}),
+    ]
+
+    # Past 48h escalation threshold: refreshes AND escalates
+    s.calls.clear()
+    [f_esc] = check_queue(s, st, c, [], NOW + timedelta(hours=49))
+    assert f_esc.escalate and not f_esc.resolved and "TBA" in f_esc.summary
+    assert s.calls == [
+        ("command", "RefreshSeries", {"seriesId": 42}),
+        ("command", "RefreshMonitoredDownloads", {}),
+    ]
+
+
+def test_tba_title_detected_from_manual_import_rejections(tmp_path):
+    c = cfg(tmp_path, tba_refresh_minutes=60)
+    st = State(c.state_path)
+    cand = {
+        "path": "/d/Show.S01E05.mkv",
+        "series": {"id": 55, "title": "Show"},
+        "episodes": [{"id": 901, "title": "TBA"}],
+        "rejections": [{"reason": "Episode has a TBA title", "type": "temporary"}],
+    }
+    s = FakeSonarr(
+        queue=[q(12, "tba2", status="completed", trackedDownloadState="importBlocked")],
+        candidates={"tba2": [cand]},
+    )
+    [f] = check_queue(s, st, c, [], NOW)
+    assert f.resolved and not f.escalate
+    assert s.calls == [
+        ("command", "RefreshSeries", {"seriesId": 55}),
+        ("command", "RefreshMonitoredDownloads", {}),
+    ]
+
+
+def test_tba_title_deduplicates_series_refresh_in_same_cycle(tmp_path):
+    c = cfg(tmp_path, tba_refresh_minutes=60)
+    st = State(c.state_path)
+    msg = [{"title": "ep.mkv", "messages": ["Episode has a TBA title and recently aired"]}]
+    s = FakeSonarr(queue=[
+        q(21, "tba_a", seriesId=42, status="completed", trackedDownloadState="importBlocked", statusMessages=msg),
+        q(22, "tba_b", seriesId=42, status="completed", trackedDownloadState="importBlocked", statusMessages=msg),
+        q(23, "tba_c", seriesId=99, status="completed", trackedDownloadState="importPending", statusMessages=msg),
+    ])
+    fs = check_queue(s, st, c, [], NOW)
+    assert len(fs) == 3 and all(f.resolved for f in fs)
+    assert s.calls == [
+        ("command", "RefreshSeries", {"seriesId": 42}),
+        ("command", "RefreshSeries", {"seriesId": 99}),
+        ("command", "RefreshMonitoredDownloads", {}),
+    ]
+
+
+def test_tba_title_dry_run_makes_no_changes(tmp_path):
+    c = cfg(tmp_path, tba_refresh_minutes=60, dry_run=True)
+    st = State(c.state_path)
+    msg = [{"title": "ep.mkv", "messages": ["Episode has a TBA title"]}]
+    s = FakeSonarr(queue=[q(31, "tba_dry", seriesId=42, status="completed", trackedDownloadState="importBlocked", statusMessages=msg)])
+    [f] = check_queue(s, st, c, [], NOW)
+    assert f.summary.startswith("[dry run]") and f.resolved and s.calls == []
+
+
+def test_tba_title_disabled_when_zero(tmp_path):
+    c = cfg(tmp_path, tba_refresh_minutes=0)
+    st = State(c.state_path)
+    msg = [{"title": "ep.mkv", "messages": ["Episode has a TBA title"]}]
+    cand = {
+        "path": "/d/ep.mkv",
+        "series": {"id": 42, "title": "Show"},
+        "episodes": [{"id": 1}],
+        "rejections": [{"reason": "Episode has a TBA title", "type": "temporary"}],
+    }
+    s = FakeSonarr(
+        queue=[q(32, "tba_off", seriesId=42, status="completed", trackedDownloadState="importBlocked", statusMessages=msg)],
+        candidates={"tba_off": [cand]},
+    )
+    [f] = check_queue(s, st, c, [], NOW)
+    assert f.escalate and s.calls == []
+
+
+def test_tba_title_ignores_still_downloading_and_clears_state_when_resolved(tmp_path):
+    c = cfg(tmp_path, tba_refresh_minutes=60)
+    st = State(c.state_path)
+    msg = [{"title": "ep.mkv", "messages": ["Episode has a TBA title"]}]
+    s_dl = FakeSonarr(queue=[q(41, "dl_tba", seriesId=42, status="downloading", trackedDownloadState="downloading", statusMessages=msg)])
+    assert check_queue(s_dl, st, c, [], NOW) == []
+    assert s_dl.calls == []
+
+    s_blk = FakeSonarr(queue=[q(41, "dl_tba", seriesId=42, status="completed", trackedDownloadState="importBlocked", statusMessages=msg)])
+    [f] = check_queue(s_blk, st, c, [], NOW)
+    assert f.resolved and "dl:dl_tba|tba" in st["first_seen"] and "dl:dl_tba|tba_refresh" in st["attempts"]
+
+    # Once title updates and item leaves queue, state keys are pruned
+    assert check_queue(FakeSonarr(queue=[]), st, c, [], NOW + timedelta(minutes=10)) == []
+    assert "dl:dl_tba|tba" not in st["first_seen"]
+    assert "dl:dl_tba|tba_refresh" not in st["attempts"]
+
+
+def test_tba_title_waits_for_refresh_series_before_refreshing_downloads(tmp_path):
+    c = cfg(tmp_path, tba_refresh_minutes=60)
+    st = State(c.state_path)
+    msg = [{"title": "ep.mkv", "messages": ["Episode has a TBA title and recently aired"]}]
+    s = FakeSonarr(queue=[q(51, "tba_wait", seriesId=77, status="completed", trackedDownloadState="importBlocked", statusMessages=msg)])
+    order = []
+    orig_cmd = s.command
+
+    def tracking_cmd(name, **body):
+        order.append(("command", name, body))
+        return orig_cmd(name, **body)
+
+    def tracking_wait(cid, timeout=180):
+        order.append(("wait_command", cid))
+        return {"status": "completed"}
+
+    s.command = tracking_cmd
+    s.wait_command = tracking_wait
+
+    [f] = check_queue(s, st, c, [], NOW)
+    assert f.resolved
+    assert order == [
+        ("command", "RefreshSeries", {"seriesId": 77}),
+        ("wait_command", 1),
+        ("command", "RefreshMonitoredDownloads", {}),
+    ]
+
+
+def test_tba_config_from_env(monkeypatch):
+    monkeypatch.setenv("SONARR_URL", "http://sonarr:8989")
+    monkeypatch.setenv("SONARR_API_KEY", "testkey")
+    monkeypatch.delenv("SONARR_INSTANCES", raising=False)
+    monkeypatch.setenv("TBA_REFRESH_MINUTES", "45")
+    monkeypatch.setenv("TBA_ESCALATE_HOURS", "24")
+    c = Config.from_env()
+    assert c.tba_refresh_minutes == 45 and c.tba_escalate_hours == 24
+
+    monkeypatch.setenv("TBA_REFRESH_MINUTES", "-5")
+    monkeypatch.setenv("TBA_ESCALATE_HOURS", "-1")
+    c2 = Config.from_env()
+    assert c2.tba_refresh_minutes == 0 and c2.tba_escalate_hours == 0
+
+
 def test_import_pending_nudged_then_escalated(tmp_path):
     c = cfg(tmp_path, import_pending_minutes=30)
     st = State(c.state_path)

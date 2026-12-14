@@ -11,7 +11,9 @@ Actions on a self-hosted runner in a second LXC.
 |---|---|---|
 | Trakt list auth broken | Token `expires` in the past, or list named in the `ImportListStatusCheck` health warning **and** the provider test fails | Back-date `expires` (PUT with `forceSave=true`), run `ImportListSync` for that list so Sonarr renews via its stored refresh token, verify with the provider test. If the refresh token is dead, notify with the one-click re-auth path. Retries at most every `TRAKT_RETRY_HOURS`. |
 | Import blocked, clean files available | `trackedDownloadState=importBlocked`; manual-import candidates have series + episodes and no rejections (e.g. "matched to series by ID") | `ManualImport` command for those files (samples etc. left behind) |
+| Import blocked, TBA episode title | Queue or manual-import rejection says the episode has a TBA/TBD title | Run `RefreshSeries` for that series (at most every `TBA_REFRESH_MINUTES`, default 60) followed by `RefreshMonitoredDownloads` so it imports once the title updates; escalate only if still TBA after `TBA_ESCALATE_HOURS` (default 48) |
 | Import blocked, release is useless | Every candidate permanently rejected as not-an-upgrade / sample / already imported | Remove from SABnzbd + blocklist, no re-search |
+| No files eligible for import | Queue message says "No files found are eligible for import" for `NO_ELIGIBLE_FILES_HOURS` (default 8) | Remove from download client + blocklist + re-search |
 | Import blocked, anything else | Unknown rejection, no files visible (path mapping) | Escalate |
 | Files gone | A queue message says the path "does not exist or is not accessible", still there after `IMPORT_PENDING_MINUTES` | Remove from the Sonarr queue only: no blocklist, no re-search, and the job stays in the download client in case it's a path mapping problem |
 | Stuck importing | `importPending`/`importing` for `IMPORT_PENDING_MINUTES` | `RefreshMonitoredDownloads` once; escalate at 3× threshold |
