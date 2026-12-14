@@ -32,6 +32,9 @@ DISCARDABLE_REJECTIONS = (
 # Sonarr can't reach the download's files (deleted or moved): the item never clears on its own.
 MISSING_PATH = "does not exist or is not accessible"
 
+# Download finished with no video files Sonarr can import (empty folder, unextracted, or junk/sample only).
+NO_ELIGIBLE_FILES = "no files found are eligible for import"
+
 
 def _messages(rec: dict) -> list[str]:
     out = [f"{m.get('title', '')}: {', '.join(m.get('messages') or [])}".strip(": ") for m in rec.get("statusMessages") or []]
@@ -61,8 +64,16 @@ class QueueChecker:
         for dl_id, recs in groups.items():
             rec = recs[0]
             tstate = rec.get("trackedDownloadState")
-            if any(MISSING_PATH in m.lower() for r in recs for m in _messages(r)):
+            all_msgs = [m.lower() for r in recs for m in _messages(r)]
+            has_no_eligible = any(NO_ELIGIBLE_FILES in m for m in all_msgs)
+            if not has_no_eligible:
+                self.state["first_seen"].pop(f"dl:{dl_id}|no_eligible", None)
+            if any(MISSING_PATH in m for m in all_msgs):
                 f = self._missing_path(dl_id, rec)
+                if f:
+                    findings.append(f)
+            elif self.cfg.no_eligible_files_hours > 0 and has_no_eligible:
+                f = self._no_eligible_files(dl_id, rec)
                 if f:
                     findings.append(f)
             elif tstate == "importBlocked":
@@ -184,6 +195,20 @@ class QueueChecker:
         # Queue only: the client keeps the job, in case the path is a mapping problem.
         return self._remove(dl_id, rec, blocklist=False, redownload=False, client=False,
                             why=f"path does not exist or is not accessible for {age_min:.0f} min")
+
+    # --- no files eligible for import ---
+
+    def _no_eligible_files(self, dl_id: str, rec: dict) -> Finding | None:
+        age_hours = (self.now - self.state.first_seen(f"dl:{dl_id}|no_eligible", self.now)) / 3600
+        if age_hours < self.cfg.no_eligible_files_hours:
+            return None
+        return self._remove(
+            dl_id,
+            rec,
+            blocklist=True,
+            redownload=True,
+            why=f"no files eligible for import for {age_hours:.1f} h",
+        )
 
     # --- stalled downloads ---
 

@@ -133,6 +133,7 @@ class Config:
     stall_minutes: int = 60
     failed_pending_minutes: int = 30
     import_pending_minutes: int = 30
+    no_eligible_files_hours: int = 8
     mass_stall_threshold: int = 3
     remove_rejected: bool = True
 
@@ -229,6 +230,7 @@ class Config:
             stall_minutes=_int("STALL_MINUTES", 60),
             failed_pending_minutes=_int("FAILED_PENDING_MINUTES", 30),
             import_pending_minutes=_int("IMPORT_PENDING_MINUTES", 30),
+            no_eligible_files_hours=max(0, _int("NO_ELIGIBLE_FILES_HOURS", 8)),
             mass_stall_threshold=_int("MASS_STALL_THRESHOLD", 3),
             remove_rejected=_bool("REMOVE_REJECTED", True),
             trakt_retry_hours=_int("TRAKT_RETRY_HOURS", 6),

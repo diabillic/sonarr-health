@@ -239,6 +239,77 @@ def test_missing_path_dry_run_changes_nothing(tmp_path):
     assert f.summary.startswith("[dry run]") and s.calls == []
 
 
+def test_no_eligible_files_waits_8_hours_then_removes_and_blocklists(tmp_path):
+    c = cfg(tmp_path, no_eligible_files_hours=8)
+    st = State(c.state_path)
+    msg = [{"title": "Show.S01", "messages": ["No files found are eligible for import in /downloads/tv/Show.S01"]}]
+    s = FakeSonarr(queue=[q(10, "pack1", status="completed", trackedDownloadState="importPending", statusMessages=msg)])
+    # First detected: starts timer, does nothing yet
+    assert check_queue(s, st, c, [], NOW) == []
+    assert s.calls == []
+    assert "dl:pack1|no_eligible" in st["first_seen"]
+    # Just before 8 hours: still waits
+    assert check_queue(s, st, c, [], NOW + timedelta(hours=7, minutes=59)) == []
+    assert s.calls == []
+    # After 8 hours: deletes from client, blocklists, and re-searches
+    [f] = check_queue(s, st, c, [], NOW + timedelta(hours=8, minutes=1))
+    assert f.resolved and "no files eligible for import" in f.summary
+    assert s.calls == [("remove", 10, {"remove_from_client": True, "blocklist": True, "skip_redownload": False})]
+
+
+def test_no_eligible_files_dry_run_changes_nothing(tmp_path):
+    c = cfg(tmp_path, no_eligible_files_hours=8, dry_run=True)
+    st = State(c.state_path)
+    msg = [{"title": "Show.S01", "messages": ["No files found are eligible for import in /downloads/tv/Show.S01"]}]
+    s = FakeSonarr(queue=[q(10, "pack1", status="completed", trackedDownloadState="importPending", statusMessages=msg)])
+    assert check_queue(s, st, c, [], NOW) == []
+    [f] = check_queue(s, st, c, [], NOW + timedelta(hours=8, minutes=5))
+    assert f.summary.startswith("[dry run]") and f.resolved and s.calls == []
+
+
+def test_no_eligible_files_disabled_when_zero(tmp_path):
+    c = cfg(tmp_path, no_eligible_files_hours=0, import_pending_minutes=30)
+    st = State(c.state_path)
+    msg = [{"title": "Show.S01", "messages": ["No files found are eligible for import in /downloads/tv/Show.S01"]}]
+    s = FakeSonarr(queue=[q(10, "pack1", status="completed", trackedDownloadState="importPending", statusMessages=msg)])
+    assert check_queue(s, st, c, [], NOW) == []
+    [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=31))
+    assert ("command", "RefreshMonitoredDownloads", {}) in s.calls
+    assert all(call[0] != "remove" for call in s.calls)
+
+
+def test_no_eligible_files_timer_resets_when_message_clears(tmp_path):
+    c = cfg(tmp_path, no_eligible_files_hours=8)
+    st = State(c.state_path)
+    msg = [{"title": "Show.S01", "messages": ["No files found are eligible for import in /downloads/tv/Show.S01"]}]
+    s_stuck = FakeSonarr(queue=[q(10, "pack1", status="completed", trackedDownloadState="importPending", statusMessages=msg)])
+    assert check_queue(s_stuck, st, c, [], NOW) == []
+    assert "dl:pack1|no_eligible" in st["first_seen"]
+    # Message clears while item is still in queue (e.g. unpacking finished)
+    s_ok = FakeSonarr(queue=[q(10, "pack1", status="downloading", trackedDownloadState="downloading")])
+    check_queue(s_ok, st, c, [], NOW + timedelta(hours=4))
+    assert "dl:pack1|no_eligible" not in st["first_seen"]
+    # Re-entering the state starts a fresh 8h timer
+    assert check_queue(s_stuck, st, c, [], NOW + timedelta(hours=5)) == []
+    assert check_queue(s_stuck, st, c, [], NOW + timedelta(hours=12, minutes=59)) == []
+    assert s_stuck.calls == []
+
+
+def test_no_eligible_files_season_pack_removes_once(tmp_path):
+    c = cfg(tmp_path, no_eligible_files_hours=8)
+    st = State(c.state_path)
+    msg = [{"title": "Pack.S01", "messages": ["No files found are eligible for import in /downloads/tv/Pack.S01"]}]
+    pack = [
+        q(101, "pack1", status="completed", trackedDownloadState="importPending", statusMessages=msg),
+        q(102, "pack1", status="completed", trackedDownloadState="importPending", statusMessages=msg),
+        q(103, "pack1", status="completed", trackedDownloadState="importPending", statusMessages=msg),
+    ]
+    s = FakeSonarr(queue=pack)
+    assert check_queue(s, st, c, [], NOW) == []
+    [f] = check_queue(s, st, c, [], NOW + timedelta(hours=8, minutes=1))
+    assert f.resolved and len(s.calls) == 1 and s.calls[0][1] == 101
+
+
 def test_import_pending_nudged_then_escalated(tmp_path):
     c = cfg(tmp_path, import_pending_minutes=30)
     st = State(c.state_path)
