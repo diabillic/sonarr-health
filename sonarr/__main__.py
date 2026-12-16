@@ -13,12 +13,13 @@ from typing import Any, Callable
 
 import requests
 
-from . import announce, health
+from . import announce, health, list_bot
 from .bus import Approvals, BusTool, Runtime, serve_mcp
 from .config import Config, SonarrInstance
 from .escalate import Tool, _build_tools, escalate
 from .findings import Finding
 from .importlists import HEALTH_SOURCE, check_import_lists
+from .list_review import ListReviewManager
 from .notice import AGENT_NAME, AVATAR, Message, Outbox
 from .notify import Notifier
 from .queue import check_queue
@@ -200,6 +201,7 @@ def run_cycle(
     notifier: Notifier,
     runtime: Runtime | None = None,
     instance: SonarrInstance | None = None,
+    list_review: ListReviewManager | None = None,
 ) -> list[Finding]:
     now = datetime.now(timezone.utc)
     url = instance.url if instance else cfg.sonarr_url
@@ -234,6 +236,15 @@ def run_cycle(
         except (requests.RequestException, SonarrError) as exc:
             log.exception("%s check failed", name)
             findings.append(Finding(f"check:{name}", f"The {name} check failed: {exc}", "error"))
+    if list_review is not None:
+        inst = instance or (cfg.instances[0] if cfg.instances else SonarrInstance(
+            name="Sonarr", slug="sonarr", url=cfg.sonarr_url, api_key=cfg.sonarr_api_key, public_url=cfg.sonarr_public_url
+        ))
+        try:
+            list_review.check_instance(inst, sonarr, now)
+        except (requests.RequestException, SonarrError) as exc:
+            log.exception("list review check failed")
+            findings.append(Finding("check:list review", f"The list review check failed: {exc}", "error"))
 
     try:
         diagnosis = (
@@ -290,13 +301,18 @@ def build_runners(cfg: Config, client_factory: Callable[[str, str], Any] | None 
     return runners
 
 
-def run_all_cycles(cfg: Config, runners: list[InstanceRunner], runtime: Runtime | None = None) -> list[Finding]:
+def run_all_cycles(
+    cfg: Config,
+    runners: list[InstanceRunner],
+    runtime: Runtime | None = None,
+    list_review: ListReviewManager | None = None,
+) -> list[Finding]:
     """Run check cycles sequentially across all configured instances with per-instance isolation."""
     all_findings: list[Finding] = []
     for runner in runners:
         try:
             all_findings.extend(
-                run_cycle(cfg, runner.sonarr, runner.state, runner.notifier, runtime, instance=runner.instance)
+                run_cycle(cfg, runner.sonarr, runner.state, runner.notifier, runtime, instance=runner.instance, list_review=list_review)
             )
         except Exception:
             log.exception("Cycle crashed for instance %s", runner.instance.slug)
@@ -358,17 +374,23 @@ def main() -> None:
         threading.Thread(target=announce.run, args=(announcer, cfg.announce_seconds, library_every),
                          name="announce", daemon=True).start()
         log.info("Posting to #announce as %s every %ss", announcer.name, cfg.announce_seconds)
+    list_review: ListReviewManager | None = None
+    if cfg.list_review_enabled and not args.once:
+        reporter = Outbox(cfg.notify_urls).send
+        list_review = ListReviewManager(cfg, report=reporter)
+        list_bot.start_bot_thread(cfg.discord_bot_token, cfg.list_review_channel_id, list_review)
     inst_summary = ", ".join(f"{inst.slug}={inst.url}" for inst in cfg.instances)
     log.info(
-        "Starting: %d instance(s) [%s] dry_run=%s escalation=%s llm_actions=%s bus=%s approvals=%s/%s bot_alerts=%s interval=%smin",
+        "Starting: %d instance(s) [%s] dry_run=%s escalation=%s llm_actions=%s bus=%s approvals=%s/%s bot_alerts=%s interval=%smin list_review=%s",
         len(cfg.instances), inst_summary, cfg.dry_run, cfg.escalation_enabled, cfg.llm_actions,
         bool(cfg.bus_token), approvals.enabled, approvals.mode, bool(cfg.bot_alert_url), cfg.interval_minutes,
+        bool(list_review),
     )
 
     while True:
         health.beat("checks", cfg.interval_minutes * 60 + CYCLE_GRACE)
         try:
-            findings = run_all_cycles(cfg, runners, runtime)
+            findings = run_all_cycles(cfg, runners, runtime, list_review=list_review)
             log.info("Cycle done: %d finding(s)", len(findings))
         except Exception:  # keep the daemon alive; next cycle may succeed
             log.exception("Cycle crashed")

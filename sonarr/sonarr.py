@@ -173,6 +173,21 @@ class Sonarr:
             },
         )
 
+    def delete_series(self, series_id: int, *, delete_files: bool, add_exclusion: bool) -> None:
+        series_id = _require_int_id(series_id, "series_id")
+        self._req("DELETE", f"/series/{series_id}", params={
+            "deleteFiles": str(_require_bool(delete_files, "delete_files")).lower(),
+            "addImportListExclusion": str(_require_bool(add_exclusion, "add_exclusion")).lower(),
+        })
+
+    def add_import_list_exclusion(self, tvdb_id: int, title: str) -> dict:
+        tvdb_id = _require_int_id(tvdb_id, "tvdb_id")
+        return self._req(
+            "POST",
+            "/importlistexclusion",
+            json={"tvdbId": tvdb_id, "title": str(title or "")},
+        ) or {}
+
     def manual_import(self, files: list[dict], import_mode: str = "auto") -> dict:
         return self.command("ManualImport", files=files, importMode=import_mode)
 

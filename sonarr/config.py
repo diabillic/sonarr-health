@@ -113,6 +113,37 @@ def _list(name: str, default: str = "") -> list[str]:
     return [p.strip() for p in raw.replace("\n", ",").split(",") if p.strip()]
 
 
+def _int_id(name: str) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw or raw in _PLACEHOLDERS:
+        return 0
+    try:
+        val = int(raw)
+    except ValueError:
+        raise SystemExit(f"{name} must be a positive integer") from None
+    if val <= 0:
+        raise SystemExit(f"{name} must be a positive integer")
+    return val
+
+
+def _id_set(name: str) -> frozenset[int]:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw or raw in _PLACEHOLDERS:
+        return frozenset()
+    out: set[int] = set()
+    for part in re.split(r"[\s,]+", raw):
+        if not part:
+            continue
+        try:
+            val = int(part)
+        except ValueError:
+            raise SystemExit(f"{name} must contain only positive integer IDs") from None
+        if val <= 0:
+            raise SystemExit(f"{name} must contain only positive integer IDs")
+        out.add(val)
+    return frozenset(out)
+
+
 @dataclass
 class Config:
     sonarr_url: str = ""
@@ -165,6 +196,11 @@ class Config:
     announce_max_age_hours: int = 24
     announce_name: str = ""  # who posts; empty = by agent ("Sonarr", "Sonarr Anime", ...)
 
+    # Interactive import-list review cards via Release Bot (list_review.py); unset = off
+    discord_bot_token: str = field(default="", repr=False)
+    list_review_channel_id: int = 0
+    discord_allowed_users: frozenset[int] = frozenset()
+
     def __post_init__(self) -> None:
         if not self.instances and self.sonarr_url:
             self.instances = [
@@ -196,6 +232,14 @@ class Config:
     @property
     def escalation_enabled(self) -> bool:
         return bool(self.opencode_api_key)
+
+    @property
+    def list_review_enabled(self) -> bool:
+        return bool(self.discord_bot_token and self.list_review_channel_id > 0)
+
+    @property
+    def list_review_path(self) -> str:
+        return os.path.join(os.path.dirname(self.state_path) or ".", "list-review.json")
 
     @property
     def link_base(self) -> str:
@@ -256,4 +300,10 @@ class Config:
             announce_seconds=max(30, _int("ANNOUNCE_SECONDS", 60)),
             announce_max_age_hours=_int("ANNOUNCE_MAX_AGE_HOURS", 24),
             announce_name=os.environ.get("ANNOUNCE_NAME", "").strip(),
+            discord_bot_token=(
+                "" if os.environ.get("DISCORD_BOT_TOKEN", "").strip() in _PLACEHOLDERS
+                else os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+            ),
+            list_review_channel_id=_int_id("LIST_REVIEW_CHANNEL_ID"),
+            discord_allowed_users=_id_set("DISCORD_ALLOWED_USERS"),
         )
