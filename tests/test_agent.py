@@ -83,7 +83,7 @@ def trakt_list(expires, access="at", refresh="rt"):
 
 def q(id_, dl, **kw):
     rec = {"id": id_, "downloadId": dl, "title": f"Show {dl}", "status": "downloading",
-           "trackedDownloadState": "downloading", "sizeleft": 1000}
+           "trackedDownloadState": "downloading", "sizeleft": 1000, "seriesId": 1}
     rec.update(kw)
     return rec
 
@@ -356,7 +356,7 @@ def test_tba_title_detected_from_manual_import_rejections(tmp_path):
         "rejections": [{"reason": "Episode has a TBA title", "type": "temporary"}],
     }
     s = FakeSonarr(
-        queue=[q(12, "tba2", status="completed", trackedDownloadState="importBlocked")],
+        queue=[q(12, "tba2", status="completed", trackedDownloadState="importBlocked", seriesId=None)],
         candidates={"tba2": [cand]},
     )
     [f] = check_queue(s, st, c, [], NOW)
@@ -483,6 +483,112 @@ def test_import_pending_nudged_then_escalated(tmp_path):
     assert check_queue(s, st, c, [], NOW + timedelta(minutes=60)) == []
     [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=91))
     assert f.escalate
+
+
+def orphan(id_, dl, **kw):
+    """A finished download whose series is no longer in Sonarr (as the API returns it: seriesId and series both null)."""
+    return q(id_, dl, status="completed", trackedDownloadState="importBlocked", sizeleft=0, seriesId=None, series=None,
+             statusMessages=[{"title": "x", "messages": ["Unknown Series"]}], **kw)
+
+
+def unmatched(*dls):
+    """Manual-import candidates that Sonarr can't map to any series in the library."""
+    return {dl: [{"path": f"/d/{dl}.mkv", "series": None, "episodes": [],
+                  "rejections": [{"reason": "Unknown Series", "type": "permanent"}]}]
+            for dl in dls}
+
+
+REMOVE_ONLY = {"remove_from_client": True, "blocklist": False, "skip_redownload": True}
+
+
+def test_orphan_removed_after_grace_without_blocklist(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = FakeSonarr(queue=[orphan(1, "a")], candidates=unmatched("a"))
+    assert check_queue(s, st, c, [], NOW) == []
+    assert check_queue(s, st, c, [], NOW + timedelta(minutes=59)) == []
+    assert s.calls == []
+    [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert f.resolved and not f.escalate and "not in Sonarr" in f.summary
+    assert s.calls == [("remove", 1, REMOVE_ONLY)]
+
+
+def test_orphan_season_pack_removed_once(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = FakeSonarr(queue=[orphan(1, "a"), orphan(2, "a")], candidates=unmatched("a"))
+    check_queue(s, st, c, [], NOW)
+    [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert f.resolved and s.calls == [("remove", 1, REMOVE_ONLY)]
+
+
+def test_pack_with_one_known_episode_is_not_an_orphan(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = FakeSonarr(queue=[orphan(1, "a"), q(2, "a", status="completed", trackedDownloadState="importBlocked", sizeleft=0, seriesId=7)],
+                   candidates=unmatched("a"))
+    check_queue(s, st, c, [], NOW)
+    fs = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert not any("not in Sonarr" in f.summary for f in fs)
+    assert not any(call[0] == "remove" for call in s.calls)
+
+
+def test_no_series_in_queue_but_files_match_a_library_series_is_imported(tmp_path):
+    c = cfg(tmp_path)
+    cand = {"path": "/d/Show.S01E01.mkv", "series": {"id": 9}, "episodes": [{"id": 1}], "rejections": []}
+    s = FakeSonarr(queue=[orphan(1, "a")], candidates={"a": [cand]})
+    [f] = check_queue(s, State(c.state_path), c, [], NOW + timedelta(minutes=61))
+    assert f.resolved and "manual import" in f.summary
+    assert not any(call[0] == "remove" for call in s.calls)
+
+
+def test_downloading_item_without_series_is_not_removed_as_orphan(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = FakeSonarr(queue=[q(1, "a", seriesId=None, series=None, sizeleft=500)])
+    for minutes in (0, 30, 61):
+        s._queue[0]["sizeleft"] -= 100  # still making progress
+        assert check_queue(s, st, c, [], NOW + timedelta(minutes=minutes)) == []
+    assert s.calls == []
+
+
+def test_many_orphans_escalate_instead_of_removing(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    dls = [f"d{i}" for i in range(4)]
+    s = FakeSonarr(queue=[orphan(i, d) for i, d in enumerate(dls)], candidates=unmatched(*dls))
+    check_queue(s, st, c, [], NOW)
+    [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert f.escalate and not f.resolved and "4" in f.summary
+    assert s.calls == []
+
+
+def test_three_orphans_are_still_removed(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    dls = [f"d{i}" for i in range(3)]
+    s = FakeSonarr(queue=[orphan(i, d) for i, d in enumerate(dls)], candidates=unmatched(*dls))
+    check_queue(s, st, c, [], NOW)
+    fs = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert len(fs) == 3 and all(f.resolved for f in fs) and len(s.calls) == 3
+
+
+def test_orphan_dry_run_reports_only(tmp_path):
+    c = cfg(tmp_path, dry_run=True)
+    st = State(c.state_path)
+    s = FakeSonarr(queue=[orphan(1, "a")], candidates=unmatched("a"))
+    check_queue(s, st, c, [], NOW)
+    [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert f.summary.startswith("[dry run]") and s.calls == []
+
+
+def test_orphan_grace_restarts_if_download_leaves_and_returns(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    check_queue(FakeSonarr(queue=[orphan(1, "a")], candidates=unmatched("a")), st, c, [], NOW)
+    check_queue(FakeSonarr(queue=[]), st, c, [], NOW + timedelta(minutes=30))
+    s = FakeSonarr(queue=[orphan(1, "a")], candidates=unmatched("a"))
+    assert check_queue(s, st, c, [], NOW + timedelta(minutes=61)) == [] and s.calls == []
 
 
 def test_state_pruned_when_download_leaves_queue(tmp_path):

@@ -1,4 +1,4 @@
-"""Queue remediation: blocked imports, stuck failures, stalled downloads.
+"""Queue remediation: orphaned downloads, blocked imports, stuck failures, stalled downloads.
 
 Queue records are grouped by downloadId, because a season pack shows up as one
 record per episode but is a single download to act on.
@@ -89,8 +89,13 @@ class QueueChecker:
 
         findings: list[Finding] = []
         stalled: list[tuple[str, dict]] = []
+        orphans: list[tuple[str, dict]] = []
         for dl_id, recs in groups.items():
             rec = recs[0]
+            if not _series_ids(recs) and self._unmatched(dl_id):
+                orphans.append((dl_id, rec))
+                continue
+            self.state["first_seen"].pop(f"dl:{dl_id}|orphan", None)
             tstate = rec.get("trackedDownloadState")
             all_msgs = [m.lower() for r in recs for m in _messages(r)]
             has_no_eligible = any(NO_ELIGIBLE_FILES in m for m in all_msgs)
@@ -134,8 +139,43 @@ class QueueChecker:
             self.sonarr.command("RefreshMonitoredDownloads")
             self.refresh_sent = True
 
+        findings.extend(self._handle_orphans(orphans))
         findings.extend(self._handle_stalled(stalled))
         return findings
+
+    # --- orphaned downloads (series no longer in Sonarr) ---
+
+    def _unmatched(self, dl_id: str) -> bool:
+        """True when the download has finished files and none of them maps to a series in the library.
+
+        A queue item can lack a series just because its release name didn't match; manual import still
+        maps those, so they are handled (imported) as usual. Unfinished downloads have no candidates.
+        """
+        candidates = self.sonarr.manual_import_candidates(dl_id)
+        return bool(candidates) and not any(c.get("series") for c in candidates)
+
+    def _handle_orphans(self, orphans: list[tuple[str, dict]]) -> list[Finding]:
+        due = [
+            (dl_id, rec) for dl_id, rec in orphans
+            if (self.now - self.state.first_seen(f"dl:{dl_id}|orphan", self.now)) / 60 >= self.cfg.orphan_minutes
+        ]
+        if not due:
+            return []
+        if len(due) > self.cfg.max_orphans_per_cycle:
+            # Many at once suggests Sonarr's library or its mapping is broken, not real orphans.
+            return [Finding(
+                "queue:mass-orphan",
+                f"{len(due)} download(s) have had no series in Sonarr for {self.cfg.orphan_minutes}+ min. "
+                "That many at once looks like a Sonarr problem, so nothing was removed.",
+                severity="error",
+                escalate=True,
+                details={"titles": [r.get("title") for _, r in due][:20]},
+            )]
+        return [
+            self._remove(dl_id, rec, blocklist=False, redownload=False,
+                         why=f"its series is not in Sonarr (orphaned for {self.cfg.orphan_minutes}+ min)")
+            for dl_id, rec in due
+        ]
 
     # --- import blocked ---
 

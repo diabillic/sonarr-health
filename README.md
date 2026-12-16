@@ -16,6 +16,7 @@ Actions on a self-hosted runner in a second LXC.
 | No files eligible for import | Queue message says "No files found are eligible for import" for `NO_ELIGIBLE_FILES_HOURS` (default 8) | Remove from download client + blocklist + re-search |
 | Import blocked, anything else | Unknown rejection, no files visible (path mapping) | Escalate |
 | Files gone | A queue message says the path "does not exist or is not accessible", still there after `IMPORT_PENDING_MINUTES` | Remove from the Sonarr queue only: no blocklist, no re-search, and the job stays in the download client in case it's a path mapping problem |
+| Orphaned download | Finished download with no series in the queue **and** no manual-import candidate matching a library series (e.g. the series was deleted after the grab), for `ORPHAN_MINUTES` (60) | Remove from SABnzbd (files deleted), no blocklist, no re-search. More than `MAX_ORPHANS_PER_CYCLE` (3) at once: remove nothing, escalate |
 | Stuck importing | `importPending`/`importing` for `IMPORT_PENDING_MINUTES` | `RefreshMonitoredDownloads` once; escalate at 3× threshold |
 | Failed in SABnzbd but not processed | `failedPending` for `FAILED_PENDING_MINUTES` | Remove + blocklist + search again |
 | Stalled download | `sizeleft` unchanged for `STALL_MINUTES` | Remove + blocklist + search again |

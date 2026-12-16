@@ -133,6 +133,8 @@ class Config:
     stall_minutes: int = 60
     failed_pending_minutes: int = 30
     import_pending_minutes: int = 30
+    orphan_minutes: int = 60
+    max_orphans_per_cycle: int = 3
     no_eligible_files_hours: int = 8
     tba_refresh_minutes: int = 60
     tba_escalate_hours: int = 48
@@ -232,6 +234,8 @@ class Config:
             stall_minutes=_int("STALL_MINUTES", 60),
             failed_pending_minutes=_int("FAILED_PENDING_MINUTES", 30),
             import_pending_minutes=_int("IMPORT_PENDING_MINUTES", 30),
+            orphan_minutes=_int("ORPHAN_MINUTES", 60),
+            max_orphans_per_cycle=_int("MAX_ORPHANS_PER_CYCLE", 3),
             no_eligible_files_hours=max(0, _int("NO_ELIGIBLE_FILES_HOURS", 8)),
             tba_refresh_minutes=max(0, _int("TBA_REFRESH_MINUTES", 60)),
             tba_escalate_hours=max(0, _int("TBA_ESCALATE_HOURS", 48)),
