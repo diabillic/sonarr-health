@@ -4,12 +4,12 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from sonarr_agent.config import Config, SonarrInstance, parse_instances, slugify
-from sonarr_agent.escalate import _build_tools, _redact, escalate, run_agent
-from sonarr_agent.importlists import BACKDATED_EXPIRY, check_import_lists, parse_dt
-from sonarr_agent.queue import check_queue
-from sonarr_agent.sonarr import field_value
-from sonarr_agent.state import State
+from sonarr.config import Config, SonarrInstance, parse_instances, slugify
+from sonarr.escalate import _build_tools, _redact, escalate, run_agent
+from sonarr.importlists import BACKDATED_EXPIRY, check_import_lists, parse_dt
+from sonarr.queue import check_queue
+from sonarr.sonarr import field_value
+from sonarr.state import State
 
 NOW = datetime(2026, 10, 23, 12, 0, tzinfo=timezone.utc)
 
@@ -668,7 +668,7 @@ def test_get_health_tool_hides_ignored_sources(tmp_path):
 
 
 def test_escalation_disabled_without_key(tmp_path):
-    from sonarr_agent.findings import Finding
+    from sonarr.findings import Finding
     c = cfg(tmp_path)
     assert escalate(FakeSonarr(), State(c.state_path), c, [Finding("k", "x", escalate=True)]) is None
 
@@ -688,7 +688,7 @@ class FakeOutbox:
 
 
 def test_approvals_codes_attempts_expiry_and_fail_closed():
-    from sonarr_agent.bus import Approvals, BusTool, schema
+    from sonarr.bus import Approvals, BusTool, schema
     ran = []
     tool = BusTool("remove_queue_item", "remove", schema(), lambda queue_id: ran.append(queue_id) or "removed", read_only=False)
     sent = []
@@ -721,9 +721,9 @@ def _rpc(url, token, method, params=None, id_=1):
 
 
 def test_bus_mcp_endpoint_end_to_end(tmp_path):
-    from sonarr_agent.__main__ import ACTION_TOOLS
-    from sonarr_agent.bus import Approvals, BusTool, Runtime, schema, serve_mcp
-    from sonarr_agent.findings import Finding
+    from sonarr.__main__ import ACTION_TOOLS
+    from sonarr.bus import Approvals, BusTool, Runtime, schema, serve_mcp
+    from sonarr.findings import Finding
 
     rt = Runtime("sonarr", revision="abc123")
     rt.record([Finding("dl:x", "'Show' removed and blocklisted.", "info", resolved=True)], "1. do the thing")
@@ -735,12 +735,12 @@ def test_bus_mcp_endpoint_end_to_end(tmp_path):
     ]
     approvals, sent = Approvals("sonarr", []), []
     approvals.outbox = FakeOutbox(sent)
-    server = serve_mcp("127.0.0.1", 0, "s3cret", tools, "sonarr-agent", approvals)
+    server = serve_mcp("127.0.0.1", 0, "s3cret", tools, "sonarr", approvals)
     url = f"http://127.0.0.1:{server.server_address[1]}/mcp"
     try:
         assert _rpc(url, "wrong", "tools/list").status_code == 401
         init = _rpc(url, "s3cret", "initialize", {"protocolVersion": "2025-06-18"}).json()["result"]
-        assert init["serverInfo"]["name"] == "sonarr-agent" and "tools" in init["capabilities"]
+        assert init["serverInfo"]["name"] == "sonarr" and "tools" in init["capabilities"]
         assert _rpc(url, "s3cret", "notifications/initialized", id_=None).status_code == 202
         listed = {t["name"]: t["annotations"] for t in _rpc(url, "s3cret", "tools/list").json()["result"]["tools"]}
         assert listed["get_queue"]["readOnlyHint"] and listed["remove_queue_item"]["destructiveHint"]
@@ -775,16 +775,16 @@ def test_bus_mcp_endpoint_end_to_end(tmp_path):
 
 
 def test_bus_tools_mark_sonarr_actions_destructive(tmp_path):
-    from sonarr_agent.__main__ import bus_tools
-    from sonarr_agent.bus import Runtime
+    from sonarr.__main__ import bus_tools
+    from sonarr.bus import Runtime
     tools = {t.name: t for t in bus_tools(cfg(tmp_path), Runtime("sonarr"))}
     assert not tools["remove_queue_item"].read_only and not tools["import_files"].read_only
     assert tools["get_queue"].read_only and tools["agent_status"].read_only
 
 
 def test_alerts_go_to_bot_first_then_fall_back(tmp_path, monkeypatch):
-    from sonarr_agent import notify
-    from sonarr_agent.findings import Finding
+    from sonarr import notify
+    from sonarr.findings import Finding
     sent, pushed = [], []
     st = State(str(tmp_path / "s.json"))
     n = notify.Notifier([], 12, st, bot_url="http://bot:8766/alert", bot_token="t")
@@ -815,7 +815,7 @@ def test_deploy_renders_every_setting_it_is_given():
 
 
 def test_client_approval_mode_runs_audited_and_fails_closed():
-    from sonarr_agent.bus import Approvals, BusTool, schema
+    from sonarr.bus import Approvals, BusTool, schema
     events = []
     tool = BusTool("remove_queue_item", "remove", schema(), lambda queue_id: events.append(("ran", queue_id)) or "removed",
                    read_only=False)
@@ -864,11 +864,11 @@ def _load_plugin(tmp_path, monkeypatch, bus_url):
 
 def test_hermes_plugin_gates_only_destructive_agent_tools(tmp_path, monkeypatch):
     pytest.importorskip("yaml")
-    from sonarr_agent.bus import Approvals, BusTool, Runtime, schema, serve_mcp
+    from sonarr.bus import Approvals, BusTool, Runtime, schema, serve_mcp
     tools = Runtime("sonarr").common_tools(check_is_destructive=True) + [
         BusTool("get_queue", "q", schema(), lambda: []),
         BusTool("remove_queue_item", "r", schema(), lambda **a: "x", read_only=False)]
-    server = serve_mcp("127.0.0.1", 0, "s3cret", tools, "sonarr-agent", Approvals("sonarr", [], mode="client"))
+    server = serve_mcp("127.0.0.1", 0, "s3cret", tools, "sonarr", Approvals("sonarr", [], mode="client"))
     try:
         p = _load_plugin(tmp_path, monkeypatch, f"http://127.0.0.1:{server.server_address[1]}/mcp")
         assert p.pre_tool_call("mcp__sonarr__get_queue", {}) is None  # read-only: no prompt
@@ -899,7 +899,7 @@ def test_hermes_plugin_asks_when_it_cannot_read_config(tmp_path, monkeypatch):
 
 
 def test_health_fails_when_a_loop_is_overdue_or_an_endpoint_is_down(tmp_path, monkeypatch):
-    from sonarr_agent import health
+    from sonarr import health
 
     monkeypatch.setenv("HEALTH_DIR", str(tmp_path / "health"))
     assert health.check()[0] == ["nothing has checked in yet"]
@@ -916,20 +916,20 @@ def test_health_fails_when_a_loop_is_overdue_or_an_endpoint_is_down(tmp_path, mo
 
 
 def test_discord_posts_are_sent_under_the_agents_own_name(monkeypatch):
-    from sonarr_agent import notice
+    from sonarr import notice
 
     posted = []
     monkeypatch.setattr(notice, "_post_webhook", lambda url, payload: posted.append(payload) or True)
     url = "https://discord.com/api/webhooks/" + "1/fake-TOKEN"  # split so secret scanners don't flag it
     assert notice.Outbox([url]).send(notice.Message("hi"))
     notice.Outbox([url], username="Someone else").send(notice.Message("hi"))
-    assert [p["username"] for p in posted] == ["sonarr-agent", "Someone else"]
+    assert [p["username"] for p in posted] == ["sonarr", "Someone else"]
     assert posted[0]["avatar_url"].endswith("/png/sonarr.png")
 
 
 def test_undelivered_digest_is_retried(tmp_path):
-    from sonarr_agent import notify
-    from sonarr_agent.findings import Finding
+    from sonarr import notify
+    from sonarr.findings import Finding
     st = State(str(tmp_path / "s.json"))
     n = notify.Notifier([], 12, st)
     sent, ok = [], [False]
@@ -948,7 +948,7 @@ def test_undelivered_digest_is_retried(tmp_path):
 # --- P0 security hardening tests ---
 
 def test_remove_queue_item_rejects_path_traversal_and_bool(tmp_path):
-    from sonarr_agent.sonarr import Sonarr
+    from sonarr.sonarr import Sonarr
 
     calls = []
 
@@ -1145,7 +1145,7 @@ def test_homelab_approvals_allowlist_fails_closed(tmp_path, monkeypatch):
 
 def test_bus_rejects_negative_content_length_and_wrong_arg_types():
     import io
-    from sonarr_agent.bus import Approvals, BusTool, MAX_BODY, make_handler, schema
+    from sonarr.bus import Approvals, BusTool, MAX_BODY, make_handler, schema
 
     class _Buf(io.BytesIO):
         def close(self):
@@ -1214,7 +1214,7 @@ def test_bus_rejects_negative_content_length_and_wrong_arg_types():
         read_only=True,
     )
     tools = {t.name: t for t in (remove_tool, typed_tool)}
-    H = make_handler("s3cret", tools, "sonarr-agent", "1.0", approvals)
+    H = make_handler("s3cret", tools, "sonarr", "1.0", approvals)
 
     # Handler timeout = 30
     status, _, timeouts = call_handler(H, post_req(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()))
@@ -1318,8 +1318,8 @@ def test_bus_rejects_negative_content_length_and_wrong_arg_types():
 # --- P1 hardening: escalation marking, deadline, error wrapper, notify fallback, prompt ---
 
 def test_escalate_marks_only_when_diagnosis_returned(tmp_path, monkeypatch):
-    from sonarr_agent import escalate as esc
-    from sonarr_agent.findings import Finding
+    from sonarr import escalate as esc
+    from sonarr.findings import Finding
     c = cfg(tmp_path, opencode_api_key="k")
     st = State(c.state_path)
     pending = [Finding("k", "x", escalate=True)]
@@ -1334,7 +1334,7 @@ def test_escalate_marks_only_when_diagnosis_returned(tmp_path, monkeypatch):
 
 
 def test_run_agent_stops_at_deadline(monkeypatch):
-    from sonarr_agent import escalate as esc
+    from sonarr import escalate as esc
     monkeypatch.setattr(esc, "DEADLINE_SECONDS", -1)
     llm = ScriptedLLM([{"finish_reason": "stop", "message": {"role": "assistant", "content": "late"}}])
     assert esc.run_agent(llm, [], "p") is None
@@ -1353,8 +1353,8 @@ def test_tool_call_wrapper_survives_network_errors(tmp_path):
 
 
 def test_failed_bot_with_no_fallback_targets_is_not_delivered(tmp_path, monkeypatch):
-    from sonarr_agent import notify
-    from sonarr_agent.findings import Finding
+    from sonarr import notify
+    from sonarr.findings import Finding
     st = State(str(tmp_path / "s.json"))
     n = notify.Notifier([], 12, st, bot_url="http://bot:8766/alert", bot_token="t")
     monkeypatch.setattr(notify, "push_alert", lambda *a: False)
@@ -1364,12 +1364,12 @@ def test_failed_bot_with_no_fallback_targets_is_not_delivered(tmp_path, monkeypa
 
 
 def test_system_prompt_marks_tool_output_untrusted():
-    from sonarr_agent import escalate as esc
+    from sonarr import escalate as esc
     assert "untrusted" in esc.SYSTEM_PROMPT
 
 
 def test_history_page_and_library_requests():
-    from sonarr_agent.sonarr import Sonarr
+    from sonarr.sonarr import Sonarr
 
     class Resp:
         status_code, content = 200, b"[]"
@@ -1407,12 +1407,12 @@ def test_config_announce_defaults(monkeypatch):
 
 
 def test_make_announcer(tmp_path, monkeypatch):
-    from sonarr_agent.__main__ import make_announcer
+    from sonarr.__main__ import make_announcer
     cfg = Config(sonarr_url="http://sonarr:8989", sonarr_api_key="k", state_path=str(tmp_path / "state.json"),
                  announce_webhook_url=HOOK)
     a = make_announcer(cfg, client=object())
     assert (a.flavour, a.name, a.public_url, a.max_age) == ("sonarr", "Release Bot", "", 24 * 3600)
-    from sonarr_agent.notice import AVATAR as _icon
+    from sonarr.notice import AVATAR as _icon
     assert a.avatar == _icon and a.icon == _icon  # posts show the app's icon, not Tux
     assert a.path == str(tmp_path / "announce.json") and a.webhook.url == HOOK
     cfg.sonarr_public_url, cfg.announce_name = "https://tv.example.invalid/", "Shows"
@@ -1550,8 +1550,8 @@ def test_config_instances_validation_never_leaks_api_key():
 
 
 def test_notifier_uses_custom_author_and_agent_id(tmp_path, monkeypatch):
-    from sonarr_agent import notify
-    from sonarr_agent.findings import Finding
+    from sonarr import notify
+    from sonarr.findings import Finding
 
     pushed, sent_msgs = [], []
     st = State(str(tmp_path / "s.json"))
@@ -1575,8 +1575,8 @@ def test_notifier_uses_custom_author_and_agent_id(tmp_path, monkeypatch):
 
 
 def test_escalate_includes_instance_name_in_prompt(tmp_path, monkeypatch):
-    from sonarr_agent import escalate as esc
-    from sonarr_agent.findings import Finding
+    from sonarr import escalate as esc
+    from sonarr.findings import Finding
 
     c = cfg(tmp_path, opencode_api_key="k")
     st = State(c.state_path)
@@ -1594,7 +1594,7 @@ def test_escalate_includes_instance_name_in_prompt(tmp_path, monkeypatch):
 
 
 def test_tagged_webhook_prefixes_post_and_edit_without_mutating_or_doubling():
-    from sonarr_agent.__main__ import _TaggedWebhook
+    from sonarr.__main__ import _TaggedWebhook
 
     calls = []
 
@@ -1642,7 +1642,7 @@ def test_tagged_webhook_prefixes_post_and_edit_without_mutating_or_doubling():
 
 
 def test_multi_announcer_isolates_instance_failures():
-    from sonarr_agent.__main__ import _MultiAnnouncer
+    from sonarr.__main__ import _MultiAnnouncer
 
     events = []
 
@@ -1684,8 +1684,8 @@ def test_multi_announcer_isolates_instance_failures():
 
 
 def test_make_announcer_for_secondary_tagged_instance(tmp_path, monkeypatch):
-    from sonarr_agent import notice
-    from sonarr_agent.__main__ import _TaggedWebhook, make_announcer
+    from sonarr import notice
+    from sonarr.__main__ import _TaggedWebhook, make_announcer
 
     alerts = []
 
@@ -1697,7 +1697,7 @@ def test_make_announcer_for_secondary_tagged_instance(tmp_path, monkeypatch):
             alerts.append((self.urls, msg))
             return True
 
-    monkeypatch.setattr("sonarr_agent.__main__.Outbox", RecordingOutbox)
+    monkeypatch.setattr("sonarr.__main__.Outbox", RecordingOutbox)
 
     c = Config(
         instances=[
@@ -1738,8 +1738,8 @@ def test_make_announcer_for_secondary_tagged_instance(tmp_path, monkeypatch):
 
 def test_bus_tools_multi_instance_routing_and_single_instance_compat(tmp_path):
     import io
-    from sonarr_agent.__main__ import ACTION_TOOLS, bus_tools
-    from sonarr_agent.bus import Approvals, Runtime, make_handler
+    from sonarr.__main__ import ACTION_TOOLS, bus_tools
+    from sonarr.bus import Approvals, Runtime, make_handler
 
     # Single-instance compatibility: no "instance" property added
     single_cfg = cfg(tmp_path)
@@ -1821,7 +1821,7 @@ def test_bus_tools_multi_instance_routing_and_single_instance_compat(tmp_path):
         def sendall(self, data):
             self._w.write(data)
 
-    handler = make_handler("tok", tools, "sonarr-agent", "1.0", Approvals("sonarr", []))
+    handler = make_handler("tok", tools, "sonarr", "1.0", Approvals("sonarr", []))
     body = json.dumps({
         "jsonrpc": "2.0",
         "id": 1,
@@ -1841,9 +1841,9 @@ def test_bus_tools_multi_instance_routing_and_single_instance_compat(tmp_path):
 
 def test_multi_instance_cycle_and_runtime_snapshot(tmp_path, monkeypatch):
     import requests
-    from sonarr_agent import __main__ as main_mod
-    from sonarr_agent.bus import Runtime
-    from sonarr_agent.findings import Finding
+    from sonarr import __main__ as main_mod
+    from sonarr.bus import Runtime
+    from sonarr.findings import Finding
 
     secret_1 = "SECRET_API_KEY_ONE_999"
     secret_2 = "SECRET_API_KEY_TWO_888"
@@ -1943,7 +1943,7 @@ def test_multi_instance_cycle_and_runtime_snapshot(tmp_path, monkeypatch):
 def test_main_once_runs_all_instances_without_logging_secrets(tmp_path, monkeypatch, caplog):
     import logging
     import sys
-    from sonarr_agent import __main__ as main_mod
+    from sonarr import __main__ as main_mod
 
     secret_1 = "SECRET_MAIN_API_KEY_111"
     secret_2 = "SECRET_ANIME_API_KEY_222"
@@ -1970,7 +1970,7 @@ def test_main_once_runs_all_instances_without_logging_secrets(tmp_path, monkeypa
     monkeypatch.delenv("ANNOUNCE_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("AGENT_BUS_TOKEN", raising=False)
     monkeypatch.setattr(main_mod, "Sonarr", StubSonarr)
-    monkeypatch.setattr(sys, "argv", ["sonarr_agent", "--once"])
+    monkeypatch.setattr(sys, "argv", ["sonarr", "--once"])
 
     with caplog.at_level(logging.INFO):
         main_mod.main()

@@ -8,7 +8,7 @@ from datetime import datetime
 
 import pytest
 
-from sonarr_agent.announce import (AnnounceError, Announcer, View, airs, episode_code, human_size, render, run,
+from sonarr.announce import (AnnounceError, Announcer, View, airs, episode_code, human_size, render, run,
                                    view_from, view_from_item)
 
 HOOK = "https://discord.com/api/webhooks/" + "1/tok"  # split so secret scanners don't flag it
@@ -536,7 +536,7 @@ class Resp:
 
 
 def test_webhook_post_edit_and_errors():
-    from sonarr_agent.announce import Webhook
+    from sonarr.announce import Webhook
     sent, answers, slept = [], [], []
 
     class Session:
@@ -562,8 +562,8 @@ def test_webhook_post_edit_and_errors():
 
 
 def test_default_name_by_agent():
-    from sonarr_agent.announce import default_name
-    assert [default_name(a) for a in ("sonarr-agent", "sonarr-anime-agent", "radarr-agent", "radarr4k-agent")] == [
+    from sonarr.announce import default_name
+    assert [default_name(a) for a in ("sonarr", "sonarr-anime-agent", "radarr", "radarr4k-agent")] == [
         "Sonarr", "Sonarr Anime", "Radarr", "Radarr 4K"]
     assert default_name("something-else") == "Something Else"
 
@@ -623,7 +623,7 @@ def test_rejected_post_is_skipped_and_explained(world):
 
 
 def test_webhook_names_a_rejection_with_discords_reason():
-    from sonarr_agent.announce import Webhook
+    from sonarr.announce import Webhook
 
     class Session:
         def request(self, method, url, **kw):
@@ -672,7 +672,7 @@ def test_pager_reads_on_while_a_page_ends_new(world):
 
 
 def test_too_many_new_records_warns(world, caplog, monkeypatch):
-    import sonarr_agent.announce as announce
+    import sonarr.announce as announce
     started(world, 10)
     monkeypatch.setattr(announce, "MAX_PAGES", 1)
     world.client.records += [rec(11 + i, "episodeFileRenamed", 1, dl=None) for i in range(150)]
@@ -690,7 +690,7 @@ def test_max_age_is_at_least_an_hour(world):
 
 
 def test_webhook_refuses_a_url_that_isnt_discords():
-    from sonarr_agent.announce import Webhook
+    from sonarr.announce import Webhook
     asked = []
 
     class Session:
@@ -705,7 +705,7 @@ def test_webhook_refuses_a_url_that_isnt_discords():
 
 
 def test_bad_webhook_url_is_logged_at_start_and_alerted_once(world, caplog):
-    from sonarr_agent.announce import Webhook
+    from sonarr.announce import Webhook
     with caplog.at_level("ERROR"):
         world.announcer = Announcer(world.client, "sonarr", Webhook("discord://1/t"), world.path, "Sonarr", AVATAR,
                                     PUBLIC, 24, lambda level, text: world.alerts.append((level, text)))
@@ -776,7 +776,7 @@ UHD_FILE = {"id": 56, "relativePath": "Movie (2024).mp4",
 
 
 def test_media_from_a_file():
-    from sonarr_agent.announce import media_from_files
+    from sonarr.announce import media_from_files
     assert media_from_files([ANIME_FILE]) == {"audio_codec": "AAC 2.0",
                                               "audio_langs": ["Japanese"], "subtitles": ["Arabic", "English"]}
     assert media_from_files([UHD_FILE]) == {"audio_codec": "TrueHD Atmos 7.1", "audio_langs": ["English", "French"],
@@ -871,8 +871,8 @@ def test_radarr_movie_without_file_waits(world):
 # --- Release Bot ---
 
 def test_posts_as_release_bot_with_the_apps_icon_as_avatar_and_beside_the_event():
-    from sonarr_agent import announce
-    from sonarr_agent.announce import BOT_NAME
+    from sonarr import announce
+    from sonarr.announce import BOT_NAME
     assert BOT_NAME == "Release Bot" and not hasattr(announce, "BOT_AVATAR")  # no Tux: each app's own icon
     payload = render(view_from("sonarr", GRAB), BOT_NAME, AVATAR, PUBLIC, icon=AVATAR)
     assert payload["username"] == "Release Bot" and payload["avatar_url"] == AVATAR

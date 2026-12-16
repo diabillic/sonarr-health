@@ -1,4 +1,4 @@
-# sonarr-health-agent
+# sonarr-health
 
 A small service that watches one or more Sonarr v4 or v5 instances (SABnzbd + Trakt lists), fixes the
 routine breakages itself, and hands anything unusual to an LLM (via OpenCode Go) for a
@@ -102,7 +102,7 @@ Every push to `main` runs the tests. The deploy job then sends the build context
 a Docker host. There, the root-owned `agent-deploy` builds the image and replaces the container,
 and rolls back if the new one doesn't stay up. Each build pulls the newest base image and runs
 `apt-get full-upgrade`, so every deployed image is fully patched. State lives in the
-`sonarr-agent-data` volume.
+`sonarr-data` volume.
 
 | Variable | Expected value |
 |---|---|
@@ -110,7 +110,7 @@ and rolls back if the new one doesn't stay up. Each build pulls the newest base 
 | `PRIORITY` | `high` (default) or `low`. Picks the deploying runner (`[self-hosted, proxmox]` or `[self-hosted, low-priority]`) and sets the container label `homelab.priority`. |
 | `BUS_HOST_PORT` | Optional. Host port for the agent bus when several agents share a host. The container still listens on `AGENT_BUS_PORT`. |
 
-To prepare a Docker host, run `deploy/docker-host.sh` from the dockerfile-agent repository. It
+To prepare a Docker host, run `deploy/docker-host.sh` from the dockerfile repository. It
 installs `agent-deploy`, creates the `deploy` user, allows only the given runners in, and turns
 on unattended security upgrades. The LXC deployment below (`deploy/provision.sh`) still works as
 an alternative.
@@ -118,9 +118,9 @@ an alternative.
 ### LXC deployment (alternative)
 
 ```
- GitHub ──push──▶ runner LXC (gh-runner) ──ssh deploy@──▶ agent LXC (sonarr-agent) ──▶ Sonarr API
-                  self-hosted, labels               systemd: sonarr-agent.service
-                  proxmox,lan                       /opt/sonarr-agent, /etc/sonarr-agent/agent.env
+ GitHub ──push──▶ runner LXC (gh-runner) ──ssh deploy@──▶ agent LXC (sonarr) ──▶ Sonarr API
+                  self-hosted, labels               systemd: sonarr.service
+                  proxmox,lan                       /opt/sonarr, /etc/sonarr/agent.env
 ```
 
 Both LXCs are unprivileged Debian on the Proxmox host, using DHCP (add reservations for
@@ -128,7 +128,7 @@ their MACs).
 
 **Every push to `main`:** tests run on a GitHub-hosted runner, then (once you've set up your own
 runner and `AGENT_HOST`) the deploy job renders `agent.env` from repo variables + secrets, rsyncs
-code to `deploy@AGENT_HOST:staging/`, and runs `sudo sonarr-agent-install`. That root-owned
+code to `deploy@AGENT_HOST:staging/`, and runs `sudo sonarr-install`. That root-owned
 installer (the only thing `deploy` may sudo) rebuilds the venv if `requirements.txt` changed,
 swaps in the new code, writes the systemd unit, restarts, and **rolls back to the previous
 release** if the service isn't up after 20s. Pull requests run tests only.
@@ -147,7 +147,7 @@ runner for your repository, generates the runner's deploy key and authorises it 
 pins the agent's SSH host key on the runner, and sets the `AGENT_HOST` repo variable. The target
 repository is detected from the clone (`gh repo view`); set `GH_REPO=owner/name` to override.
 
-`deploy/lxc/sonarr-agent-install` is installed root-owned at bootstrap and deliberately **not**
+`deploy/lxc/sonarr-install` is installed root-owned at bootstrap and deliberately **not**
 updated by CI deploys. After changing it, re-run `deploy/provision.sh`.
 
 ### Self-hosted runners and public repositories
@@ -195,18 +195,18 @@ Changing a variable or secret takes effect on the next deploy: re-run the workfl
 ### Operating
 
 ```bash
-ssh root@<agent-ip> journalctl -u sonarr-agent -f      # live log
-ssh root@<agent-ip> systemctl status sonarr-agent
-cat /opt/sonarr-agent/app/REVISION                     # deployed commit
+ssh root@<agent-ip> journalctl -u sonarr -f      # live log
+ssh root@<agent-ip> systemctl status sonarr
+cat /opt/sonarr/app/REVISION                     # deployed commit
 ```
 
-State (stall timers, cooldowns, notification dedupe) is `/var/lib/sonarr-agent/state.json`
+State (stall timers, cooldowns, notification dedupe) is `/var/lib/sonarr/state.json`
 (with `state-<slug>.json` alongside it for each additional instance in `SONARR_INSTANCES`);
 deleting a state file just restarts its timers.
 
-The container has a Docker health check (`python -m sonarr_agent.health`): it turns `unhealthy` when a
+The container has a Docker health check (`python -m sonarr.health`): it turns `unhealthy` when a
 check cycle is more than 15 minutes overdue (`INTERVAL_MINUTES` plus 15) or the agent bus stops
-answering `/health`. `docker inspect --format '{{json .State.Health}}' sonarr-agent` shows why.
+answering `/health`. `docker inspect --format '{{json .State.Health}}' sonarr` shows why.
 
 ## Agent bus (MCP for an assistant such as Hermes Agent)
 
@@ -270,5 +270,5 @@ mcp_servers:
 ```bash
 pip install -r requirements.txt pytest
 pytest -q
-python -m sonarr_agent --once   # with SONARR_URL / SONARR_API_KEY / STATE_PATH exported
+python -m sonarr --once   # with SONARR_URL / SONARR_API_KEY / STATE_PATH exported
 ```

@@ -15,10 +15,10 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=${GH_REPO:-$(cd "$HERE" && "$GH" repo view --json nameWithOwner --jq .nameWithOwner)}
 [[ -n "$REPO" ]] || { echo "set GH_REPO=owner/name" >&2; exit 1; }
 RUNNER_NAME=${RUNNER_NAME:-gh-runner}
-AGENT_NAME=${AGENT_NAME:-sonarr-agent}
+AGENT_NAME=${AGENT_NAME:-sonarr}
 # Public key put in the LXCs' root authorized_keys for admin access.
 ADMIN_PUBKEY=${ADMIN_PUBKEY:-$HOME/.ssh/id_ed25519.pub}
-REMOTE=/root/sonarr-agent-provision
+REMOTE=/root/sonarr-provision
 
 passthru=""
 for v in STORAGE BRIDGE VLAN TEMPLATE_STORAGE DISTRO; do
@@ -30,7 +30,7 @@ kv() { sed -n "s/^$1=//p" <<<"$2" | tail -1; }
 echo "==> Copying scripts to $PVE:$REMOTE"
 ssh "$PVE" "mkdir -p $REMOTE"
 scp -q "$HERE/proxmox/create-lxc.sh" "$HERE/lxc/bootstrap-runner.sh" "$HERE/lxc/bootstrap-agent.sh" \
-  "$HERE/lxc/sonarr-agent-install" "$PVE:$REMOTE/"
+  "$HERE/lxc/sonarr-install" "$PVE:$REMOTE/"
 scp -q "$ADMIN_PUBKEY" "$PVE:$REMOTE/admin.pub"
 
 echo "==> Runner LXC"
@@ -54,8 +54,8 @@ DEPLOY_PUBKEY=$(kv DEPLOY_PUBKEY "$out")
 
 echo "==> Preparing agent CT $ACT"
 ssh "$PVE" "pct push $ACT $REMOTE/bootstrap-agent.sh /root/bootstrap-agent.sh && \
-  pct push $ACT $REMOTE/sonarr-agent-install /root/sonarr-agent-install && \
-  pct exec $ACT -- env LC_ALL=C.UTF-8 DEPLOY_PUBKEY='$DEPLOY_PUBKEY' INSTALLER=/root/sonarr-agent-install \
+  pct push $ACT $REMOTE/sonarr-install /root/sonarr-install && \
+  pct exec $ACT -- env LC_ALL=C.UTF-8 DEPLOY_PUBKEY='$DEPLOY_PUBKEY' INSTALLER=/root/sonarr-install \
   bash /root/bootstrap-agent.sh"
 
 echo "==> Trusting agent host key on runner (read via Proxmox, not over the network)"

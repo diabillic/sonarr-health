@@ -38,7 +38,7 @@ STAGES = {  # stage -> (author line, colour); {noun} episode/movie, {thing} seri
 }
 EVENTS = {"grabbed": "grabbed", "downloadFolderImported": "imported", "downloadFailed": "failed"}
 PACK_TITLES = 10  # episode titles listed before "+N more"
-NAMES = {"sonarr-agent": "Sonarr", "sonarr-anime-agent": "Sonarr Anime", "radarr-agent": "Radarr",
+NAMES = {"sonarr": "Sonarr", "sonarr-anime-agent": "Sonarr Anime", "radarr": "Radarr",
          "radarr4k-agent": "Radarr 4K"}  # who posts, by agent (ANNOUNCE_NAME overrides)
 DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 TZ = "America/New_York"

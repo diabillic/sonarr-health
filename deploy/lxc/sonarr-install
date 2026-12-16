@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Installed as /usr/local/sbin/sonarr-agent-install in the agent LXC; run by `deploy` via sudo.
-# Promotes /home/deploy/staging into /opt/sonarr-agent, restarts the service, and rolls
+# Installed as /usr/local/sbin/sonarr-install in the agent LXC; run by `deploy` via sudo.
+# Promotes /home/deploy/staging into /opt/sonarr, restarts the service, and rolls
 # back to the previous release if the service doesn't stay up.
 set -euo pipefail
 
 STAGE=/home/deploy/staging
-ROOT=/opt/sonarr-agent
-UNIT=/etc/systemd/system/sonarr-agent.service
+ROOT=/opt/sonarr
+UNIT=/etc/systemd/system/sonarr.service
 
-[[ -d "$STAGE/sonarr_agent" && -f "$STAGE/requirements.txt" && -f "$STAGE/agent.env" ]] \
+[[ -d "$STAGE/sonarr" && -f "$STAGE/requirements.txt" && -f "$STAGE/agent.env" ]] \
   || { echo "staging is incomplete" >&2; exit 1; }
 
 # Config: root-owned, readable by the service account only.
-install -m 640 -o root -g sonarr-agent "$STAGE/agent.env" /etc/sonarr-agent/agent.env
+install -m 640 -o root -g sonarr "$STAGE/agent.env" /etc/sonarr/agent.env
 
 # Rebuild the venv only when requirements change.
 req_hash=$(sha256sum "$STAGE/requirements.txt" | cut -d' ' -f1)
@@ -28,7 +28,7 @@ fi
 
 rm -rf "$ROOT/app.new"
 install -d "$ROOT/app.new"
-cp -r "$STAGE/sonarr_agent" "$STAGE/requirements.txt" "$ROOT/app.new/"
+cp -r "$STAGE/sonarr" "$STAGE/requirements.txt" "$ROOT/app.new/"
 [[ -f "$STAGE/REVISION" ]] && cp "$STAGE/REVISION" "$ROOT/app.new/"
 # Normalise modes: staged files can arrive owner-only; the service account must read them.
 chown -R root:root "$ROOT/app.new"
@@ -44,13 +44,13 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=sonarr-agent
-Group=sonarr-agent
-Environment=STATE_PATH=/var/lib/sonarr-agent/state.json
-EnvironmentFile=/etc/sonarr-agent/agent.env
-WorkingDirectory=/opt/sonarr-agent/app
-ExecStart=/opt/sonarr-agent/venv/bin/python -m sonarr_agent
-StateDirectory=sonarr-agent
+User=sonarr
+Group=sonarr
+Environment=STATE_PATH=/var/lib/sonarr/state.json
+EnvironmentFile=/etc/sonarr/agent.env
+WorkingDirectory=/opt/sonarr/app
+ExecStart=/opt/sonarr/venv/bin/python -m sonarr
+StateDirectory=sonarr
 Restart=on-failure
 RestartSec=30
 NoNewPrivileges=yes
@@ -60,22 +60,22 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable sonarr-agent >/dev/null 2>&1
-systemctl restart sonarr-agent
+systemctl enable sonarr >/dev/null 2>&1
+systemctl restart sonarr
 
 # Healthy = still active after 20s (config errors exit immediately; first cycle runs right away).
 sleep 20
-if systemctl is-active --quiet sonarr-agent; then
-  echo "sonarr-agent running $(cat "$ROOT/app/REVISION" 2>/dev/null || echo '')"
-  journalctl -u sonarr-agent -n 15 --no-pager -o cat
+if systemctl is-active --quiet sonarr; then
+  echo "sonarr running $(cat "$ROOT/app/REVISION" 2>/dev/null || echo '')"
+  journalctl -u sonarr -n 15 --no-pager -o cat
   exit 0
 fi
 
-echo "sonarr-agent failed to start; rolling back" >&2
-journalctl -u sonarr-agent -n 40 --no-pager -o cat >&2
+echo "sonarr failed to start; rolling back" >&2
+journalctl -u sonarr -n 40 --no-pager -o cat >&2
 if [[ -d "$ROOT/app.prev" ]]; then
   rm -rf "$ROOT/app.failed"; mv "$ROOT/app" "$ROOT/app.failed"; mv "$ROOT/app.prev" "$ROOT/app"
   [[ -d "$ROOT/venv.prev" ]] && { rm -rf "$ROOT/venv"; mv "$ROOT/venv.prev" "$ROOT/venv"; }
-  systemctl restart sonarr-agent
+  systemctl restart sonarr
 fi
 exit 1

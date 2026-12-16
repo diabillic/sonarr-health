@@ -26,7 +26,7 @@ from .state import State
 
 log = logging.getLogger(__name__)
 
-USER_AGENT = "sonarr-health-agent/1.0"
+USER_AGENT = "sonarr-health/1.0"
 MAX_TURNS = 15
 DEADLINE_SECONDS = 600  # overall cap on one diagnosis
 SECRET_RE = re.compile(r"(?i)(api[_-]?key|apikey|token|password|secret)([\"'=:\s]+)([^\s&\"',}]+)")
