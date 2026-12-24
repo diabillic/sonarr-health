@@ -70,6 +70,9 @@ and nothing in Sonarr needs configuring.
     old → new quality.
   - "Imported: …" (green) when it imports.
   - "Upgrade imported: …" (blue) when it replaced a file, with old → new quality.
+  - "Replacement grabbed: …" and "Replacement imported: …" instead, when someone picked a copy of lower quality
+    than the file it replaces. What the app chose itself is always called an upgrade: its profile can score a
+    lower quality higher.
   - "Download failed: …" (red) when it fails, with the reason.
 - **An outcome is a new message,** and the grab's is deleted: Discord notifies on a new message but not on
   an edit. So a download notifies twice, and the channel still shows it once. One that's over before the agent

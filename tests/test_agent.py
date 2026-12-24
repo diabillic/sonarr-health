@@ -1502,6 +1502,15 @@ def test_history_page_and_library_requests():
     assert asked[1][:2] == ("GET", "http://sonarr:8989/api/v3/series")
 
 
+def test_quality_ranks_are_the_apps_order(monkeypatch):
+    from sonarr.sonarr import Sonarr
+
+    client = Sonarr("http://sonarr:1", "k")
+    found = [{"quality": {"name": "CAM"}, "weight": 3}, {"quality": {"name": "HDTV-1080p"}, "weight": 17}]
+    monkeypatch.setattr(client, "_req", lambda method, path, **kw: {("GET", "/qualitydefinition"): found}[method, path])
+    assert client.quality_ranks() == {"CAM": 3, "HDTV-1080p": 17}
+
+
 HOOK = "https://discord.com/api/webhooks/" + "1/t"  # split so secret scanners don't flag it
 ANNOUNCE_SETTINGS = ("ANNOUNCE_WEBHOOK_URL", "ANNOUNCE_SECONDS", "ANNOUNCE_MAX_AGE_HOURS", "ANNOUNCE_NAME")
 
@@ -2159,6 +2168,3 @@ def test_public_scan_splits_pipe_and_semicolon_canaries(monkeypatch):
     assert "otherkey1234567890" in vals
     assert "Sonarr" not in vals
     assert "Anime" not in vals
-
-
-

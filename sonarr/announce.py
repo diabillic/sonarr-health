@@ -42,6 +42,8 @@ TITLES = {  # stage -> what the title leads with
     "grabbed": "New release grabbed", "imported": "Imported", "upgraded": "Upgrade imported",
     "failed": "Download failed", "added": "New {thing} added",
 }
+# A grab the app chose itself: an upgrade by its own rules, which can score a lower quality higher.
+AUTOMATIC = {"Rss", "Search", "UserInvokedSearch", "ReleasePush"}
 EVENTS = {"grabbed": "grabbed", "downloadFolderImported": "imported", "downloadFailed": "failed"}
 TITLE_LIMIT = 256  # Discord's
 PACK_TITLES = 10  # episode titles listed before "+N more"
@@ -65,6 +67,8 @@ class View:
     quality: str = ""
     old_quality: str = ""
     upgrade: bool = False  # a grab that will replace a file
+    automatic: bool = False  # chosen by the app, not picked by a person
+    lower: bool = False  # the file it replaces is of better quality, so it's not called an upgrade
     audio_codec: str = ""  # "AAC 2.0": from the imported file
     audio_langs: list[str] = field(default_factory=list)  # parsed from the release on grab, the file's on import
     subtitles: list[str] = field(default_factory=list)
@@ -230,6 +234,7 @@ def view_from(flavour: str, rec: dict) -> View:
     view = View(flavour=flavour, stage=EVENTS.get(rec.get("eventType", ""), "grabbed"), **_item_fields(flavour, item),
                 size=_int(data.get("size")),
                 quality=str(((rec.get("quality") or {}).get("quality") or {}).get("name") or ""),
+                automatic=data.get("releaseSource") in AUTOMATIC,
                 audio_langs=language_names(rec.get("languages")),
                 failure=str(data.get("message") or "") if rec.get("eventType") == "downloadFailed" else "",
                 first_at=str(rec.get("date") or ""))
@@ -273,6 +278,8 @@ def render(view: View, name: str, avatar: str, public_url: str, icon: str = "") 
     label, colour = STAGES[stage if stage in STAGES else "grabbed"]
     if partial:  # what's in is available: the count says how much, yellow says it isn't all there yet
         colour = STAGES["grabbed"][1]
+    if stage == "upgraded" and view.lower:
+        label = "{Noun} replaced"
     label = label.format(noun=noun, Noun=noun.capitalize(), thing=thing)
 
     if sonarr and view.episodes and stage != "added":
@@ -283,7 +290,9 @@ def render(view: View, name: str, avatar: str, public_url: str, icon: str = "") 
     if partial:
         status = "Partly imported"
     elif stage == "grabbed" and view.upgrade:
-        status = "Upgrade grabbed"
+        status = "Replacement grabbed" if view.lower else "Upgrade grabbed"
+    elif stage == "upgraded" and view.lower:
+        status = "Replacement imported"
     title = f"{status}: {title}"
     out: list[dict] = []
 
@@ -434,6 +443,7 @@ class Announcer:
         self.alert = alert or (lambda level, text: None)
         self.failures, self.alerted, self.gone_alerted, self.rejected_alerted = 0, False, False, False
         self.beat: Callable[[], None] = lambda: None  # run() sets the health heartbeat
+        self.ranks: dict[str, int] = {}  # the app's order of qualities, read when first needed
         self.state: dict[str, Any] = {"last_id": None, "messages": {}, "upgrades": {}, "known": None,
                                       "pending": {},  # added with nothing downloaded yet (id -> seen at)
                                       "announced": {},  # titles with an import posted (id -> when)
@@ -627,7 +637,7 @@ class Announcer:
     def _mark_upgrade(self, view: View, run_: list[dict], records: list[dict]) -> None:
         """Say on a grab's View whether it's an upgrade: like an import, only if every file is replaced."""
         found = [self._replaced_file(r, records) for r in run_]
-        view.upgrade = all(replaces for replaces, _, _ in found)
+        view.upgrade, view.lower = all(replaces for replaces, _, _ in found), False
         if not view.upgrade:
             return
         _, file_id, quality = found[0]
@@ -637,6 +647,19 @@ class Announcer:
             except Exception as exc:  # posting goes on without it
                 log.warning("announce: file %s unreadable (%s)", file_id, type(exc).__name__)
         view.old_quality = quality
+        view.lower = self._lower(view)
+
+    def _lower(self, view: View) -> bool:
+        """Whether a person put a file in place of a better one, by the app's own order of qualities."""
+        if view.automatic or not view.old_quality or view.old_quality == view.quality:
+            return False
+        if not self.ranks:
+            try:
+                self.ranks = self.client.quality_ranks()
+            except Exception as exc:  # posting goes on without them; the next one asks again
+                log.warning("announce: quality ranks unreadable (%s)", type(exc).__name__)
+        old, new = self.ranks.get(view.old_quality), self.ranks.get(view.quality)
+        return old is not None and new is not None and new < old
 
     def _mark_deleted(self, run_: list[dict], now: float) -> None:
         """Remember the files deleted for an upgrade: the import that follows is one."""
@@ -693,6 +716,7 @@ class Announcer:
             done = set(view.imported) if self.flavour == "sonarr" else set(items)
             view.stage = "upgraded" if done and done <= upgraded else "imported"
             view.quality = _quality(first) or view.quality
+            view.lower = view.stage == "upgraded" and self._lower(view)
             media = media_from_files(self._media(run_))
             if media:
                 had_file = bool(view.audio_codec or view.subtitles)  # a pack's earlier file: add to its languages

@@ -83,6 +83,11 @@ class Sonarr:
         """One episode file, with its media info (codecs, audio and subtitle languages)."""
         return self._req("GET", f"/episodefile/{int(file_id)}") or {}
 
+    def quality_ranks(self) -> dict[str, int]:
+        """Each quality's place in the app's own order, worst first."""
+        found = self._req("GET", "/qualitydefinition") or []
+        return {d["quality"]["name"]: int(d["weight"]) for d in found}
+
     def library(self) -> list[dict]:
         """Every series."""
         return self._req("GET", "/series") or []

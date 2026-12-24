@@ -268,6 +268,14 @@ class FakeClient:
             raise found
         return copy.deepcopy(found)
 
+    ranks: dict = {"CAM": 3, "WEBDL-480p": 11, "WEBDL-720p": 15, "Bluray-720p": 16, "HDTV-1080p": 17,
+                   "WEBDL-1080p": 18, "WEBRip-1080p": 18, "Bluray-1080p": 19}
+
+    def quality_ranks(self):
+        if isinstance(self.ranks, Exception):
+            raise self.ranks
+        return dict(self.ranks)
+
     def library(self):
         if self.down:
             raise RuntimeError("GET /series -> 503")
@@ -949,6 +957,76 @@ def test_grab_of_a_movie_with_a_file_is_an_upgrade(world):
     [(_, p)] = world.hook.posts
     assert title(p).startswith("Upgrade grabbed: ")
     assert fields(p["embeds"][0])["Quality"] == "WEBDL-480p → Bluray-720p"
+
+
+def grab_over(world, old, new, source="InteractiveSearch", ranks=None):
+    """The post for a grab of `new`, picked by `source`, while the movie has an `old` file."""
+    radarr_world(world, dict(RGRAB, id=11, date=at(1), movie=movie(55), quality={"quality": {"name": new}},
+                             data=dict(RGRAB["data"], releaseSource=source)))
+    world.client.files = {55: {"quality": {"quality": {"name": old}}}}
+    if ranks is not None:
+        world.client.ranks = ranks
+    world.announcer.poll(T0 + 60)
+    [(_, p)] = world.hook.posts
+    assert fields(p["embeds"][0])["Quality"] == f"{old} → {new}"
+    return title(p).split(":")[0]
+
+
+def test_picking_a_worse_copy_is_a_replacement(world):
+    assert grab_over(world, "HDTV-1080p", "CAM") == "Replacement grabbed"
+    assert world.announcer.state["messages"]["SABnzbd_nzo_mov"]["view"]["lower"] is True
+
+
+@pytest.mark.parametrize("old,new", [("CAM", "HDTV-1080p"), ("WEBDL-1080p", "WEBRip-1080p"),
+                                     ("WEBDL-1080p", "WEBDL-1080p"), ("HDTV-1080p", "Made up")])
+def test_picking_a_better_or_equal_copy_is_an_upgrade(world, old, new):
+    assert grab_over(world, old, new) == "Upgrade grabbed"
+
+
+@pytest.mark.parametrize("source", ["Rss", "Search", "UserInvokedSearch", "ReleasePush"])
+def test_what_the_app_chose_is_an_upgrade_by_its_own_rules(world, source):
+    """It can score a lower quality higher, by the profile's custom formats."""
+    assert grab_over(world, "Bluray-1080p", "WEBDL-1080p", source) == "Upgrade grabbed"
+
+
+def test_without_the_ranks_it_still_posts_and_asks_again(world, caplog):
+    assert grab_over(world, "HDTV-1080p", "CAM", ranks=RuntimeError("GET /qualitydefinition -> 500")) == "Upgrade grabbed"
+    assert "ranks" in caplog.text
+    del world.client.ranks
+    world.client.records.append(dict(RGRAB, id=12, date=at(2), movie=movie(55), downloadId="next",
+                                     quality={"quality": {"name": "CAM"}}))
+    world.announcer.poll(T0 + 120)
+    assert current(world)[-1].startswith("Replacement grabbed: ")
+
+
+@pytest.mark.parametrize("source,status,line", [("InteractiveSearch", "Replacement imported", "Episode replaced"),
+                                                ("Rss", "Upgrade imported", "Episode upgraded")])
+def test_a_worse_copy_that_imports_says_so_too(world, source, status, line):
+    started(world, 10)
+    world.client.records.append(rec(11, "grabbed", 1, episode=ep(1), quality="WEBDL-720p", releaseSource=source))
+    world.announcer.poll(T0 + 60)
+    world.client.records += [
+        rec(12, "episodeFileDeleted", 5, dl=None, episode=ep(1), quality="WEBDL-1080p", reason="Upgrade"),
+        rec(13, "downloadFolderImported", 5, episode=ep(1), quality="WEBDL-720p")]
+    world.announcer.poll(T0 + 360)
+    [p] = world.hook.messages.values()
+    assert title(p).startswith(f"{status}: ") and author(p) == line
+    assert fields(p["embeds"][0])["Quality"] == "WEBDL-1080p → WEBDL-720p"
+
+
+def test_what_came_in_decides_not_what_was_expected(world):
+    """Radarr can read a file as better than its release name."""
+    started(world, 10)
+    world.client.records.append(rec(11, "grabbed", 1, episode=dict(ep(1), episodeFileId=70), quality="CAM",
+                                    releaseSource="InteractiveSearch"))
+    world.client.files = {70: {"quality": {"quality": {"name": "WEBDL-720p"}}}}
+    world.announcer.poll(T0 + 60)
+    assert current(world)[0].startswith("Replacement grabbed: ")
+    world.client.records += [
+        rec(12, "episodeFileDeleted", 5, dl=None, episode=ep(1), quality="WEBDL-720p", reason="Upgrade"),
+        rec(13, "downloadFolderImported", 5, episode=ep(1), quality="HDTV-1080p")]
+    world.announcer.poll(T0 + 360)
+    assert [t.split(":")[0] for t in current(world)] == ["Upgrade imported"]
 
 
 def test_grab_of_a_movie_without_a_file_is_new(world):
