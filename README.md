@@ -106,7 +106,7 @@ To set it up:
 
 ## Import-list review cards
 
-When `DISCORD_BOT_TOKEN` and `LIST_REVIEW_CHANNEL_ID` are set, the agent posts an interactive card to Discord whenever an enabled import list adds a new series:
+When `DISCORD_BOT_TOKEN` and `LIST_REVIEW_CHANNEL_ID` are set, the agent posts an interactive card to Discord whenever an enabled import list adds a new series, titled `Added by list: <name> (<year>)`:
 
 - **Import-list tag prerequisite:** Sonarr's `/api/v3` API does not report which series came from an import list directly, so configure a tag on each enabled import list in Sonarr (**Settings → Import Lists → Tags**). The agent matches newly added series whose `tags` overlap with any enabled auto-add import list's tags (and logs a one-time reminder if an enabled list has no tags).
 - **List settings:** in **Settings → Import Lists**, set **Monitor** to `None` and turn off **Search for Missing Episodes** on each list. Sonarr otherwise downloads the series before you've seen the card.

@@ -239,7 +239,7 @@ def test_matches_enabled_auto_add_import_list_tags_and_deduplicates(tmp_path):
     assert mgr.check_instance(cfg.instances[0], client, T0 + timedelta(minutes=10)) == 1
     assert len(chat.posted) == 1
     _, _, embed, controls = chat.posted[0]
-    assert embed["title"] == "Multi Match (2026)"
+    assert embed["title"] == "Added by list: Multi Match (2026)"
     assert embed["url"] == "https://sonarr.example/series/multi-match-2026"
     assert any(f["name"] == "Import list" and f["value"] == "Trakt Anticipated, Trakt Trending" for f in embed["fields"])
     assert any(f["name"] == "Network" and f["value"] == "HBO" for f in embed["fields"])
@@ -516,6 +516,14 @@ def test_authorization_and_in_flight_double_click_guard(tmp_path):
     assert sum(1 for c in client.calls if c[0] == "delete_series") == 1
 
 
+def test_card_title_says_added_by_list():
+    from sonarr.list_review import render_embed
+
+    assert render_embed({"title": "Dune", "year": 2026})["title"] == "Added by list: Dune (2026)"
+    long = render_embed({"title": "x" * 300, "year": 2026})["title"]
+    assert long.startswith("Added by list: x") and len(long) == 256
+
+
 def test_embed_sanitizes_urls_and_truncates_overview():
     from sonarr.list_review import render_embed
 
@@ -672,7 +680,7 @@ def test_run_cycle_invokes_list_review_and_catches_errors(tmp_path):
     now_added = datetime.now(timezone.utc) + timedelta(seconds=1)
     client._series = [_series(10, 1010, title="New Tagged Show", added=now_added, tags=[1])]
     run_cycle(cfg, client, state, notifier, instance=cfg.instances[0], list_review=mgr)
-    assert [embed["title"] for _, _, embed, _ in chat.posted] == ["New Tagged Show (2026)"]
+    assert [embed["title"] for _, _, embed, _ in chat.posted] == ["Added by list: New Tagged Show (2026)"]
 
     client.fail_library = True
     findings = run_cycle(cfg, client, state, notifier, instance=cfg.instances[0], list_review=mgr)

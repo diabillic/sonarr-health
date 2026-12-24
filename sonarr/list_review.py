@@ -112,7 +112,7 @@ def render_embed(record: dict, avatar: str = AVATAR) -> dict:
 
     embed: dict[str, Any] = {
         "author": {"name": _author_name(record)[:256]},
-        "title": _cut(_display_title(record), 256),
+        "title": _cut(f"Added by list: {_display_title(record)}", 256),  # phones only show the title
         "color": colour,
         "fields": fields,
     }
