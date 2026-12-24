@@ -99,6 +99,17 @@ class Sonarr:
             "GET", "/manualimport", params={"downloadId": download_id, "filterExistingFiles": "true"}
         ) or []
 
+    def grabs(self, download_id: str) -> list[dict]:
+        """The grab records of one download, with the series each was for (null once it's deleted)."""
+        data = self._req("GET", "/history", params={"downloadId": download_id, "pageSize": 200, "includeSeries": "true", "includeEpisode": "true"}) or {}
+        return [r for r in data.get("records") or [] if r.get("eventType") == "grabbed"
+                and str(r.get("downloadId") or "").lower() == download_id.lower()]
+
+    def recheck_import(self, file: dict) -> dict:
+        """Sonarr's verdict on one file for the series it names, as when picking it by hand. Imports nothing."""
+        found = self._req("POST", "/manualimport", json=[{"id": 1, **file}]) or []
+        return found[0] if found else {}
+
     def logs(self, level: str = "error", count: int = 50) -> list[dict]:
         data = self._req(
             "GET",

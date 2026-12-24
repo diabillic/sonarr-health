@@ -22,9 +22,21 @@ class FakeSonarr:
         self.renew_ok = renew_ok
         self.test_ok = test_ok
         self.calls = []
+        self.grabbed = {}  # download id -> its grab records
+        self.rechecked = []  # files re-evaluated against a named title
+        self.recheck = {"rejections": []}
 
     def queue(self):
         return self._queue
+
+    def grabs(self, dl_id):
+        return self.grabbed.get(dl_id, [])
+
+    def recheck_import(self, file):
+        self.rechecked.append(file)
+        if isinstance(self.recheck, Exception):
+            raise self.recheck
+        return copy.deepcopy(self.recheck)
 
     def import_lists(self):
         return list(self._lists.values())
@@ -589,6 +601,107 @@ def test_orphan_grace_restarts_if_download_leaves_and_returns(tmp_path):
     check_queue(FakeSonarr(queue=[]), st, c, [], NOW + timedelta(minutes=30))
     s = FakeSonarr(queue=[orphan(1, "a")], candidates=unmatched("a"))
     assert check_queue(s, st, c, [], NOW + timedelta(minutes=61)) == [] and s.calls == []
+
+
+def grab(series=186, episode=7328):
+    return {"eventType": "grabbed", "seriesId": series, "episodeId": episode, "series": {"id": series, "title": "Known Show"}}
+
+
+def lost(*grabs, files=1):
+    """A finished download Sonarr no longer matches by name (a romaji title, say), with what it was grabbed for."""
+    s = FakeSonarr(queue=[orphan(1, "a")], candidates={"a": [dict(unmatched("a")["a"][0], path=f"/d/{i}.mkv") for i in range(files)]})
+    s.grabbed = {"a": list(grabs)}
+    return s
+
+
+def test_download_grabbed_for_a_library_series_is_imported_not_removed(tmp_path):
+    c = cfg(tmp_path)
+    s = lost(grab())
+    [f] = check_queue(s, State(c.state_path), c, [], NOW)  # no need to wait out the orphan hour
+    assert f.resolved and "manual import" in f.summary
+    [(name, [file])] = s.calls
+    assert name == "manual_import" and (file["seriesId"], file["episodeIds"], file["path"]) == (186, [7328], "/d/0.mkv")
+    assert file["downloadId"] == "a"
+    [asked] = s.rechecked  # Sonarr judged the file against that series and episode first
+    assert (asked["seriesId"], asked["episodeIds"], asked["downloadId"]) == (186, [7328], "a")
+
+
+def test_lost_match_waits_for_a_tba_title(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = lost(grab())
+    s.recheck = {"rejections": [{"reason": "Episode has a TBA title and recently aired", "type": "temporary"}]}
+    [f] = check_queue(s, st, c, [], NOW)
+    assert f.resolved and "TBA" in f.summary and ("command", "RefreshSeries", {"seriesId": 186}) in s.calls
+    assert not any(call[0] in ("remove", "manual_import") for call in s.calls)
+    s.recheck = {"rejections": []}  # the title is in
+    [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=70))
+    assert "manual import" in f.summary and not any(call[0] == "remove" for call in s.calls)
+
+
+@pytest.mark.parametrize("files,episodes", [(2, 1), (1, 2), (3, 3)])
+def test_lost_match_that_isnt_one_file_for_one_episode_alerts_and_keeps_it(tmp_path, files, episodes):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = lost(*[grab(episode=i) for i in range(1, episodes + 1)], files=files)
+    for minutes in (0, 61, 300):
+        [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=minutes))
+        assert f.escalate and "Known Show" in f.summary and s.calls == []
+
+
+@pytest.mark.parametrize("broken", [True, False])
+def test_lost_match_that_cant_be_rechecked_alerts_and_keeps_it(tmp_path, broken):
+    from sonarr.sonarr import SonarrError
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = lost(grab())
+    s.recheck = SonarrError("POST /manualimport -> 500") if broken else {}  # no verdict isn't a yes
+    for minutes in (0, 61):
+        [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=minutes))
+        assert f.escalate and s.calls == []
+
+
+def test_lost_match_still_there_after_the_import_alerts_and_keeps_it(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = lost(grab())
+    check_queue(s, st, c, [], NOW)
+    [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert f.escalate and "still import-blocked" in f.summary and [call[0] for call in s.calls] == ["manual_import"]
+
+
+def test_lost_match_being_imported_is_left_alone(tmp_path):
+    c = cfg(tmp_path)
+    s = lost(grab())
+    s._queue[0]["trackedDownloadState"] = "importing"
+    assert check_queue(s, State(c.state_path), c, [], NOW) == [] and s.calls == []
+
+
+def test_grab_of_a_series_since_deleted_is_still_an_orphan(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = lost({"eventType": "grabbed", "seriesId": 5, "episodeId": 6, "series": None})
+    check_queue(s, st, c, [], NOW)
+    [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert "not in Sonarr" in f.summary and s.calls == [("remove", 1, REMOVE_ONLY)]
+
+
+def test_grabs_keeps_only_this_downloads_grabs():
+    from sonarr.sonarr import Sonarr
+    s = Sonarr("http://sonarr:8989", "k")
+    asked = []
+
+    def req(method, path, **kw):
+        asked.append((method, path, kw["params"]))
+        return {"records": [{"eventType": "grabbed", "downloadId": "A", "seriesId": 1},
+                            {"eventType": "downloadFailed", "downloadId": "a", "seriesId": 1},
+                            {"eventType": "grabbed", "downloadId": "other", "seriesId": 2}]}
+
+    s._req = req
+    assert [r["seriesId"] for r in s.grabs("a")] == [1]
+    assert asked[0][:2] == ("GET", "/history") and asked[0][2]["downloadId"] == "a"
+    s._req = lambda method, path, **kw: [{"path": "/d/0.mkv", "rejections": []}] if kw["json"] == [{"id": 1, "path": "/d/0.mkv"}] else None
+    assert s.recheck_import({"path": "/d/0.mkv"}) == {"path": "/d/0.mkv", "rejections": []}
 
 
 def test_state_pruned_when_download_leaves_queue(tmp_path):

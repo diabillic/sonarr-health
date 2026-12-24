@@ -11,7 +11,7 @@ from datetime import datetime
 
 from .config import Config
 from .findings import Finding
-from .sonarr import Sonarr
+from .sonarr import Sonarr, SonarrError
 from .state import State
 
 log = logging.getLogger(__name__)
@@ -92,11 +92,18 @@ class QueueChecker:
         orphans: list[tuple[str, dict]] = []
         for dl_id, recs in groups.items():
             rec = recs[0]
-            if not _series_ids(recs) and self._unmatched(dl_id):
+            tstate = rec.get("trackedDownloadState")
+            files = [] if _series_ids(recs) else self._unmatched(dl_id)
+            grabs = [g for g in self.sonarr.grabs(dl_id) if (g.get("series") or {}).get("id")] if files else []
+            if files and not grabs:
                 orphans.append((dl_id, rec))
                 continue
             self.state["first_seen"].pop(f"dl:{dl_id}|orphan", None)
-            tstate = rec.get("trackedDownloadState")
+            if files and tstate in ("importBlocked", "importPending"):
+                f = self._lost_match(dl_id, recs, files, grabs)
+                if f:
+                    findings.append(f)
+                continue
             all_msgs = [m.lower() for r in recs for m in _messages(r)]
             has_no_eligible = any(NO_ELIGIBLE_FILES in m for m in all_msgs)
             has_tba = tstate in ("importBlocked", "importPending") and any(_is_tba_message(m) for m in all_msgs)
@@ -145,14 +152,39 @@ class QueueChecker:
 
     # --- orphaned downloads (series no longer in Sonarr) ---
 
-    def _unmatched(self, dl_id: str) -> bool:
-        """True when the download has finished files and none of them maps to a series in the library.
+    def _unmatched(self, dl_id: str) -> list[dict]:
+        """The download's finished files, if none of them maps to a series in the library; else none.
 
         A queue item can lack a series just because its release name didn't match; manual import still
         maps those, so they are handled (imported) as usual. Unfinished downloads have no candidates.
         """
         candidates = self.sonarr.manual_import_candidates(dl_id)
-        return bool(candidates) and not any(c.get("series") for c in candidates)
+        return [] if any(c.get("series") for c in candidates) else candidates
+
+    def _lost_match(self, dl_id: str, recs: list[dict], files: list[dict], grabs: list[dict]) -> Finding | None:
+        """A download whose series is in the library, though Sonarr no longer matches it by name: a grab under
+        another title is matched by ID until a series refresh drops that. Import it as what it was grabbed for
+        when that's plain (one file, one episode), else ask. Never remove it as an orphan."""
+        series = grabs[0]["series"]
+        episode_ids = sorted({g["episodeId"] for g in grabs if g.get("episodeId")})
+        if len(files) == 1 and len(episode_ids) == 1:
+            file = {**files[0], "series": series, "episodes": [{"id": episode_ids[0]}]}
+            try:
+                verdict = self.sonarr.recheck_import(_import_file(file, dl_id))
+            except SonarrError as exc:
+                log.warning("Couldn't recheck '%s': %s", recs[0].get("title", dl_id), exc)
+            else:
+                if verdict:  # no verdict isn't a yes
+                    return self._blocked(dl_id, recs, [{**file, "rejections": verdict.get("rejections") or []}])
+        rec = recs[0]
+        return Finding(
+            f"dl:{dl_id}",
+            f"'{rec.get('title', dl_id)}' was grabbed for '{series.get('title')}', which is in Sonarr, but Sonarr no longer "
+            f"matches it and its {len(files)} file(s) need importing by hand. Nothing was removed.",
+            escalate=True,
+            details={"downloadId": dl_id, "queueId": rec["id"], "seriesId": series["id"], "episodeIds": episode_ids,
+                     "files": [c.get("relativePath") or c.get("path") for c in files[:20]]},
+        )
 
     def _handle_orphans(self, orphans: list[tuple[str, dict]]) -> list[Finding]:
         due = [
@@ -179,7 +211,7 @@ class QueueChecker:
 
     # --- import blocked ---
 
-    def _blocked(self, dl_id: str, recs: list[dict]) -> Finding | None:
+    def _blocked(self, dl_id: str, recs: list[dict], candidates: list[dict] | None = None) -> Finding | None:
         rec = recs[0]
         title = rec.get("title", dl_id)
         key = f"dl:{dl_id}"
@@ -191,7 +223,8 @@ class QueueChecker:
                 escalate=True, details={"downloadId": dl_id, "queueId": rec["id"], "messages": msgs},
             )
 
-        candidates = self.sonarr.manual_import_candidates(dl_id)
+        if candidates is None:
+            candidates = self.sonarr.manual_import_candidates(dl_id)
         if not candidates:
             return Finding(
                 key,
