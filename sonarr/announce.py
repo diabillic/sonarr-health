@@ -1,9 +1,11 @@
 """#announce posts: the instance's grabs, imports, upgrades, failures and added titles, with the size
 and the file's media info (audio and subtitle languages).
 
-One Discord message per download: posted on grab, edited as it imports, upgrades or fails. A View is
-what a message shows, built only from an allow-list of history fields: history records also carry
-indexer download links with the Prowlarr API key in them, which never reach a post.
+One Discord message per download: the grab's is replaced by a new one when it imports, upgrades or fails,
+since Discord notifies on a new message but not on an edit. The title leads with the status: a
+notification shows the title, not the event line above it. A View is what a message shows, built only
+from an allow-list of history fields: history records also carry indexer download links with the Prowlarr
+API key in them, which never reach a post.
 
 The same file is shared by the four Sonarr/Radarr agents: keep the copies identical.
 """
@@ -36,7 +38,12 @@ STAGES = {  # stage -> (author line, colour); {noun} episode/movie, {thing} seri
     "failed": ("Download failed", RED),
     "added": ("New {thing} added", PURPLE),
 }
+TITLES = {  # stage -> what the title leads with
+    "grabbed": "New release grabbed", "imported": "Imported", "upgraded": "Upgrade imported",
+    "failed": "Download failed", "added": "New {thing} added",
+}
 EVENTS = {"grabbed": "grabbed", "downloadFolderImported": "imported", "downloadFailed": "failed"}
+TITLE_LIMIT = 256  # Discord's
 PACK_TITLES = 10  # episode titles listed before "+N more"
 NAMES = {"sonarr": "Sonarr", "sonarr-anime-agent": "Sonarr Anime", "radarr": "Radarr",
          "radarr4k-agent": "Radarr 4K"}  # who posts, by agent (ANNOUNCE_NAME overrides)
@@ -57,6 +64,7 @@ class View:
     size: int = 0
     quality: str = ""
     old_quality: str = ""
+    upgrade: bool = False  # a grab that will replace a file
     audio_codec: str = ""  # "AAC 2.0": from the imported file
     audio_langs: list[str] = field(default_factory=list)  # parsed from the release on grab, the file's on import
     subtitles: list[str] = field(default_factory=list)
@@ -246,7 +254,7 @@ def scrub(text: str) -> str:
     return _SECRET.sub(r"\1=[hidden]", _LINK.sub("[link]", text))
 
 
-def _cut(text: str, limit: int) -> str:
+def cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
@@ -271,11 +279,17 @@ def render(view: View, name: str, avatar: str, public_url: str, icon: str = "") 
         title = f"{view.title} ({episode_code([(e['season'], e['number']) for e in view.episodes])})"
     else:
         title = f"{view.title} ({view.year})" if view.year else view.title
+    status = TITLES[stage if stage in TITLES else "grabbed"].format(thing=thing)
+    if partial:
+        status = "Partly imported"
+    elif stage == "grabbed" and view.upgrade:
+        status = "Upgrade grabbed"
+    title = f"{status}: {title}"
     out: list[dict] = []
 
     def add(fname: str, value: str, inline: bool = False) -> None:
         if value:
-            out.append({"name": fname, "value": _cut(value, 1024), "inline": inline})
+            out.append({"name": fname, "value": cut(value, 1024), "inline": inline})
 
     single = view.episodes[0] if sonarr and len(view.episodes) == 1 else None
     if sonarr and view.episodes:
@@ -291,7 +305,8 @@ def render(view: View, name: str, avatar: str, public_url: str, icon: str = "") 
         add("Network", view.network)  # the series' network, on every Sonarr post
     if view.size:
         add("Size", human_size(view.size), True)
-    quality = f"{view.old_quality} → {view.quality}" if stage == "upgraded" and view.old_quality else view.quality
+    replaces = stage == "upgraded" or (stage == "grabbed" and view.upgrade)
+    quality = f"{view.old_quality} → {view.quality}" if replaces and view.old_quality else view.quality
     add("Quality", quality, True)
     add("Audio", " · ".join(x for x in (_list_langs(view.audio_langs), view.audio_codec) if x), True)
     add("Subtitles", _list_langs(view.subtitles), True)
@@ -307,7 +322,7 @@ def render(view: View, name: str, avatar: str, public_url: str, icon: str = "") 
         add("Runtime", f"{view.runtime} min" if view.runtime else "", True)
         add("Overview", view.overview)
 
-    e: dict = {"author": {"name": label}, "title": _cut(title, 256), "color": colour, "fields": out}
+    e: dict = {"author": {"name": label}, "title": cut(title, TITLE_LIMIT), "color": colour, "fields": out}
     if icon or avatar:
         e["author"]["icon_url"] = icon or avatar
     if public_url and view.slug:
@@ -338,7 +353,7 @@ WEBHOOK_URL = re.compile(r"^https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/
 
 
 class Webhook:
-    """Posts and edits the webhook's own messages."""
+    """Posts, edits and deletes the webhook's own messages."""
 
     def __init__(self, url: str, session: Any = None, sleep: Callable[[float], None] = time.sleep):
         self.url = url.split("?", 1)[0].rstrip("/")
@@ -354,7 +369,10 @@ class Webhook:
         body = {k: v for k, v in payload.items() if k not in ("username", "avatar_url")}  # an edit keeps the poster
         self._send("PATCH", f"{self.url}/messages/{message_id}", body)
 
-    def _send(self, method: str, url: str, payload: dict) -> dict:
+    def delete(self, message_id: str) -> None:
+        self._send("DELETE", f"{self.url}/messages/{message_id}", None)
+
+    def _send(self, method: str, url: str, payload: dict | None) -> dict:
         if self.problem:
             raise AnnounceError("invalid", self.problem)
         for _ in range(3):
@@ -417,7 +435,9 @@ class Announcer:
         self.failures, self.alerted, self.gone_alerted, self.rejected_alerted = 0, False, False, False
         self.beat: Callable[[], None] = lambda: None  # run() sets the health heartbeat
         self.state: dict[str, Any] = {"last_id": None, "messages": {}, "upgrades": {}, "known": None,
-                                      "pending": {}}  # pending: added with nothing downloaded yet (id -> seen at)
+                                      "pending": {},  # added with nothing downloaded yet (id -> seen at)
+                                      "announced": {},  # titles with an import posted (id -> when)
+                                      "stale": []}  # grab messages an outcome replaced, still to be deleted
         if getattr(webhook, "problem", ""):
             log.error("announce: %s; nothing will be posted", webhook.problem)
         try:
@@ -520,7 +540,8 @@ class Announcer:
         return files
 
     def _runs(self, records: list[dict]) -> list[list[dict]]:
-        """Consecutive records of one event for one download become one run: a pack's grab is one post."""
+        """Consecutive records of one event for one download become one run: a pack's grab is one post. The
+        deletes between a pack's imports (an upgrade logs delete, import, delete, import) join the run."""
         def key(r: dict) -> tuple:
             # A manual import has no download: one series' (or movie's) consecutive imports are one post.
             return r.get("eventType"), r.get("downloadId") or f"item:{r.get('seriesId') or r.get('movieId') or ''}"
@@ -528,8 +549,11 @@ class Announcer:
         runs: list[list[dict]] = []
         for r in records:
             k = key(r)
-            if runs and k[0] in EVENTS and not k[1].endswith(":") and key(runs[-1][0]) == k:
-                runs[-1].append(r)
+            i = len(runs) - 1
+            while i >= 0 and EVENTS.get(k[0]) == "imported" and runs[i][0].get("eventType") in DELETED:
+                i -= 1
+            if i >= 0 and k[0] in EVENTS and not k[1].endswith(":") and key(runs[i][0]) == k:
+                runs[i:] = [[x for run_ in runs[i:] for x in run_] + [r]]
             else:
                 runs.append([r])
         return runs
@@ -549,7 +573,7 @@ class Announcer:
         try:
             for run_ in self._runs(records):
                 self.beat()  # a long catch-up keeps the container healthy
-                posted = self._handle(run_, now)
+                posted = self._handle(run_, now, records)
                 self.state["last_id"] = int(run_[-1]["id"])
                 handled += len(run_)
                 if posted:  # saved right after each post or edit, so a restart never repeats one
@@ -558,22 +582,70 @@ class Announcer:
             self._failed(f"Discord didn't take a post ({exc})")
             self._save()
             return handled
+        self._sweep()
         self._prune(now)
         self._save()
         self._ok()
         return handled
 
-    def _handle(self, run_: list[dict], now: float) -> bool:
+    def _sweep(self) -> None:
+        """Delete the grab messages an outcome replaced; one Discord didn't take is tried again next poll."""
+        left: list[str] = []
+        for mid in self.state["stale"]:
+            try:
+                self.webhook.delete(mid)
+            except AnnounceError as exc:
+                if exc.kind == "failed":
+                    log.warning("announce: a replaced message wasn't deleted (%s)", exc)
+                    left.append(mid)
+        self.state["stale"] = left
+
+    def _replaced_file(self, rec: dict, records: list[dict]) -> tuple[bool, int, str]:
+        """Whether a grab replaces a file: (it does, the file's id if it's still there, its quality if known).
+
+        The movie or episode comes with today's file id, so a grab read after its import would see its own
+        file: what history says happened next comes first."""
+        item = self._item_id(rec)
+        for r in records:
+            if int(r["id"]) <= int(rec["id"]) or self._item_id(r) != item:
+                continue
+            if r.get("eventType") in DELETED and (r.get("data") or {}).get("reason") == "Upgrade":
+                return True, 0, _quality(r)
+            if EVENTS.get(r.get("eventType", "")) == "imported":
+                return False, 0, ""
+        file_id = _int((rec.get("episode") or {}).get("episodeFileId") if self.flavour == "sonarr"
+                       else (rec.get("movie") or {}).get("movieFileId"))
+        return bool(file_id), file_id, ""
+
+    def _mark_upgrade(self, view: View, run_: list[dict], records: list[dict]) -> None:
+        """Say on a grab's View whether it's an upgrade: like an import, only if every file is replaced."""
+        found = [self._replaced_file(r, records) for r in run_]
+        view.upgrade = all(replaces for replaces, _, _ in found)
+        if not view.upgrade:
+            return
+        _, file_id, quality = found[0]
+        if file_id and not quality:
+            try:
+                quality = _quality(self.client.media_file(file_id) or {})
+            except Exception as exc:  # posting goes on without it
+                log.warning("announce: file %s unreadable (%s)", file_id, type(exc).__name__)
+        view.old_quality = quality
+
+    def _mark_deleted(self, run_: list[dict], now: float) -> None:
+        """Remember the files deleted for an upgrade: the import that follows is one."""
+        for r in run_:
+            if (r.get("data") or {}).get("reason") == "Upgrade" and self._item_id(r):
+                self.state["upgrades"][str(self._item_id(r))] = {"quality": _quality(r), "at": now}
+
+    def _handle(self, run_: list[dict], now: float, records: list[dict]) -> bool:
         """Announce one run; True if a message was posted or edited."""
         first = run_[0]
         event = first.get("eventType", "")
         if _epoch(first.get("date"), now) < now - self.max_age:
             return False  # too old to announce
-        if event in DELETED:
-            if (first.get("data") or {}).get("reason") == "Upgrade":
-                for r in run_:
-                    if self._item_id(r):
-                        self.state["upgrades"][str(self._item_id(r))] = {"quality": _quality(r), "at": now}
+        self._mark_deleted([r for r in run_ if r.get("eventType") in DELETED], now)
+        run_ = [r for r in run_ if r.get("eventType") not in DELETED]
+        if not run_:
             return False
         stage = EVENTS.get(event)
         if not stage:
@@ -583,6 +655,7 @@ class Announcer:
         if entry and entry.get("at", 0) < now - self.max_age:
             entry = None  # too old to edit: a new message
         view = View.load(entry["view"]) if entry else view_from(self.flavour, first)
+        before = view.stage if entry else ""
         if not entry and stage == "imported" and len(run_) > 1:  # each file once: a grab's size is the release's
             files = {str((r.get("data") or {}).get("importedPath") or r.get("id")): _int((r.get("data") or {}).get("size"))
                      for r in run_}
@@ -597,6 +670,8 @@ class Announcer:
         upgraded = set(entry.get("upgraded", [])) if entry else set()
         if stage == "grabbed":
             view.stage = "grabbed"
+            if not entry or view.upgrade:  # a pack's later grab can only make it less of an upgrade
+                self._mark_upgrade(view, run_, records)
         elif stage == "imported":
             if self.flavour == "sonarr":
                 view.imported = sorted(set(view.imported) | set(items))
@@ -619,6 +694,12 @@ class Announcer:
         else:
             view.stage = "failed"
             view.failure = scrub(str((first.get("data") or {}).get("message") or ""))
+        # An outcome is a new message, so it notifies; a pack's later imports only edit it.
+        done = ("imported", "upgraded")
+        replaced = ""
+        if entry and view.stage != "grabbed" and before != view.stage and not (before in done and view.stage in done):
+            replaced, entry = entry["id"], None
+            view.first_at = str(first.get("date") or view.first_at)
         payload = render(view, self.name, self.avatar, self.public_url, self.icon)
         if entry:
             try:
@@ -639,7 +720,12 @@ class Announcer:
                     return False
                 raise
         self.gone_alerted = self.rejected_alerted = False
+        if replaced:
+            self.state["stale"].append(replaced)
         if stage == "imported":
+            title_id = _int(first.get("seriesId" if self.flavour == "sonarr" else "movieId"))
+            if title_id:
+                self.state["announced"][str(title_id)] = now
             for i in items:  # used only now that the post went through
                 self.state["upgrades"].pop(str(i), None)
         entry["view"], entry["upgraded"] = view.dump(), sorted(upgraded)
@@ -651,11 +737,13 @@ class Announcer:
         cut = now - self.max_age
         self.state["messages"] = {k: v for k, v in self.state["messages"].items() if v.get("at", 0) >= cut}
         self.state["upgrades"] = {k: v for k, v in self.state["upgrades"].items() if v.get("at", 0) >= cut}
+        self.state["announced"] = {k: at for k, at in self.state["announced"].items() if at >= cut}
 
     # --- added series/movies ---
 
     def check_library(self, now: float | None = None) -> int:
-        """Post titles added since the last check; the first check only records what's there."""
+        """Post titles added since the last check, unless their import was posted already; the first check
+        only records what's there."""
         now = now or time.time()
         try:
             items = [i for i in self.client.library() if i.get("id") is not None]
@@ -679,7 +767,7 @@ class Announcer:
                 pending.setdefault(str(iid), now)  # added from a list, say: announced at its first download
                 known.add(iid)
                 continue
-            if due:
+            if due and str(iid) not in self.state["announced"]:
                 try:
                     self.webhook.post(render(view_from_item(self.flavour, item), self.name, self.avatar,
                                              self.public_url, self.icon))

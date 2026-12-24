@@ -1609,6 +1609,9 @@ def test_tagged_webhook_prefixes_post_and_edit_without_mutating_or_doubling():
         def edit(self, message_id, payload):
             calls.append(("edit", message_id, payload))
 
+        def delete(self, message_id):
+            calls.append(("delete", message_id, None))
+
     wh = _TaggedWebhook(FakeWebhook(), "  Anime  ")
     assert wh.url == HOOK and wh.problem == "" and wh.tag == "Anime"
 
@@ -1639,6 +1642,17 @@ def test_tagged_webhook_prefixes_post_and_edit_without_mutating_or_doubling():
     wh.edit("msg-42", fresh_edit)
     assert calls[2][2]["embeds"][0]["author"]["name"] == "[Anime] Download failed"
     assert fresh_edit["embeds"][0]["author"]["name"] == "Download failed"
+
+    wh.delete("msg-42")
+    assert calls[3] == ("delete", "msg-42", None)
+
+    titled = {"embeds": [{"title": "Imported: Show: Part Two (2026)"}, {"title": "Imported: " + "T" * 246}]}
+    wh.post(titled)
+    once = calls[4][2]
+    assert once["embeds"][0]["title"] == "Imported: [Anime] Show: Part Two (2026)"  # where a notification shows it
+    assert len(once["embeds"][1]["title"]) == 256  # Discord rejects a longer one
+    wh.edit("msg-42", once)
+    assert calls[5][2]["embeds"][0]["title"] == once["embeds"][0]["title"]
 
 
 def test_multi_announcer_isolates_instance_failures():

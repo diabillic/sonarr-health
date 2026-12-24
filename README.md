@@ -62,14 +62,20 @@ With `ANNOUNCE_WEBHOOK_URL` set, the agent posts Sonarr's activity to a Discord 
 Sonarr's history every `ANNOUNCE_SECONDS` (60) on its own thread, so posts are at most a minute late,
 and nothing in Sonarr needs configuring.
 
-- **One message per download.** It's posted on grab ("Grabbed", yellow), then edited as the download
-  moves on:
-  - "New episode available" (green) when it imports.
-  - "Episode upgraded" (blue) when it replaced a file, with old → new quality.
-  - "Download failed" (red) when it fails, with the reason.
-- **Season packs** stay one message, which counts "4 of 12 imported" until every episode is in.
-- **New series** get a "New series added" post (purple) once something has downloaded: a series added
-  from a list with no files yet is announced when its first file lands.
+- **One message per download, with the status in the title,** so a Discord notification says what
+  happened:
+  - "New release grabbed: …" or "Upgrade grabbed: …" (yellow). It's an upgrade when every episode already has a
+    file, and the post shows
+    old → new quality.
+  - "Imported: …" (green) when it imports.
+  - "Upgrade imported: …" (blue) when it replaced a file, with old → new quality.
+  - "Download failed: …" (red) when it fails, with the reason.
+- **An outcome is a new message,** and the grab's is deleted: Discord notifies on a new message but not on
+  an edit. So a download notifies twice, and the channel still shows it once.
+- **Season packs** are one message too. If only some episodes are in, it says "Partly imported: …" and
+  counts "4 of 12 imported"; later episodes edit it without notifying again.
+- **New series** get a "New series added" post (purple) once the series has a file, unless a download of
+  it was just announced: that's for series whose files were already on disk.
 - **What a post shows:** Episodes, Airs (in the container's `TZ`) and Network, then Size and
   Quality, then the file's media info (Audio: languages, codec and channels; Subtitles: languages),
   then the episode overview, the poster and the fanart. A grab shows the audio languages parsed from
@@ -89,7 +95,8 @@ and nothing in Sonarr needs configuring.
     Discord's reason.
 - **Its state** lives in `announce.json` beside `state.json` (with `announce-<slug>.json` for each
   additional instance in `SONARR_INSTANCES`). When an instance includes the optional `announce_tag`
-  field (e.g. `Anime`), its `#announce` embed headers are prefixed with `[Anime]`.
+  field (e.g. `Anime`), its `#announce` posts carry `[Anime]` in the
+  header and the title ("Imported: [Anime] …").
 
 To set it up:
 1. Create a webhook in the channel (Channel settings → Integrations → Webhooks).

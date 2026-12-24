@@ -54,7 +54,8 @@ ACTION_TOOLS = {"remove_queue_item", "import_files", "run_command"}
 
 
 class _TaggedWebhook:
-    """Wrap an announce webhook to prefix embed author names with '[tag] '."""
+    """Wrap an announce webhook to put '[tag] ' before embed author names and, in titles, after the status
+    ("Imported: [tag] Name")."""
 
     def __init__(self, webhook: Any, tag: str):
         self.webhook = webhook
@@ -82,6 +83,9 @@ class _TaggedWebhook:
                 name = author.get("name")
                 if isinstance(name, str) and name and not name.startswith(prefix):
                     e["author"] = {**author, "name": f"{prefix}{name}"}
+            status, sep, rest = str(e.get("title") or "").partition(": ")
+            if sep and not rest.startswith(prefix):
+                e["title"] = announce.cut(f"{status}{sep}{prefix}{rest}", announce.TITLE_LIMIT)
             tagged_embeds.append(e)
         out["embeds"] = tagged_embeds
         return out
@@ -91,6 +95,9 @@ class _TaggedWebhook:
 
     def edit(self, message_id: str, payload: dict) -> None:
         return self.webhook.edit(message_id, self._tag_payload(payload))
+
+    def delete(self, message_id: str) -> None:
+        return self.webhook.delete(message_id)
 
 
 class _MultiAnnouncer:

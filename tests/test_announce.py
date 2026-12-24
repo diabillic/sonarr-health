@@ -110,7 +110,7 @@ def test_sonarr_grab_layout():
     e = embed(view_from("sonarr", GRAB))
     assert e["author"] == {"name": "Grabbed", "icon_url": AVATAR}
     assert e["color"] == 0xF1C40F
-    assert e["title"] == "Mike Judges Beavis and Butt-Head (S04E19)"
+    assert e["title"] == "New release grabbed: Mike Judges Beavis and Butt-Head (S04E19)"
     assert e["url"] == PUBLIC + "/series/mike-judges-beavis-and-butt-head"
     assert [f["name"] for f in e["fields"]] == ["Episodes", "Airs", "Network", "Size", "Quality", "Audio", "E19 Overview"]
     f = fields(e)
@@ -147,7 +147,7 @@ def test_upgrade_shows_old_and_new_quality():
 def test_pack_lists_ten_then_more():
     e = embed(pack(12))
     f = fields(e)
-    assert e["title"] == "Mike Judges Beavis and Butt-Head (S01E01–E12)"
+    assert e["title"] == "New release grabbed: Mike Judges Beavis and Butt-Head (S01E01–E12)"
     assert f["Episodes"].splitlines() == [f"E{i:02} Part {i}" for i in range(1, 11)] + ["+2 more"]
     assert "Airs" not in f and "E19 Overview" not in f
     assert f["Overview"] == "Two teenage slackers, now middle-aged."
@@ -166,7 +166,7 @@ def test_pack_counts_imports_and_turns_green_when_all_in():
 
 def test_radarr_layout():
     e = embed(view_from("radarr", RGRAB), name="Radarr", public_url="https://radarr.example.invalid")
-    assert e["title"] == "Planes, Trains and Automobiles (1987)"
+    assert e["title"] == "New release grabbed: Planes, Trains and Automobiles (1987)"
     assert e["url"] == "https://radarr.example.invalid/movie/planes-trains-and-automobiles-2609"
     assert [f["name"] for f in e["fields"]] == ["Size", "Quality", "Studio", "Runtime", "Overview"]
     f = fields(e)
@@ -190,10 +190,10 @@ def test_failed_is_red_with_reason():
 def test_added_item():
     e = embed(view_from_item("sonarr", SERIES))
     assert e["author"]["name"] == "New series added" and e["color"] == 0x9B59B6
-    assert e["title"] == "Mike Judges Beavis and Butt-Head (2022)"
+    assert e["title"] == "New series added: Mike Judges Beavis and Butt-Head (2022)"
     assert fields(e)["Network"] == "Paramount+"
     e = embed(view_from_item("radarr", MOVIE), name="Radarr")
-    assert e["author"]["name"] == "New movie added" and e["title"] == "Planes, Trains and Automobiles (1987)"
+    assert e["author"]["name"] == "New movie added" and e["title"] == "New movie added: Planes, Trains and Automobiles (1987)"
 
 
 @pytest.mark.parametrize("stage", ["grabbed", "imported", "upgraded", "failed"])
@@ -277,6 +277,7 @@ class FakeClient:
 class FakeWebhook:
     def __init__(self):
         self.posts, self.edits, self.fail, self.messages, self.next_id = [], [], None, {}, 1
+        self.deleted, self.fail_delete = [], None
 
     def post(self, payload):
         if self.fail:
@@ -294,6 +295,13 @@ class FakeWebhook:
             raise AnnounceError("no message")
         self.edits.append((message_id, payload))
         self.messages[message_id] = payload
+
+    def delete(self, message_id):
+        if self.fail_delete:
+            raise AnnounceError(self.fail_delete)
+        if self.messages.pop(message_id, None) is None:
+            raise AnnounceError("no message")
+        self.deleted.append(message_id)
 
 
 @pytest.fixture
@@ -330,15 +338,14 @@ def test_first_poll_posts_nothing_and_remembers_newest(world):
     assert [author(p) for _, p in world.hook.posts] == ["Grabbed"]
 
 
-def test_grab_then_import_edits_one_message(world):
+def test_grab_then_import_leaves_one_message(world):
     started(world, 10)
     world.client.records.append(rec(11, "grabbed", 1, episode=ep(1)))
     world.announcer.poll(T0 + 60)
     world.client.records.append(rec(12, "downloadFolderImported", 5, episode=ep(1)))
     world.announcer.poll(T0 + 360)
-    assert len(world.hook.posts) == 1
-    [(mid, payload)] = world.hook.edits
-    assert mid == world.hook.posts[0][0] and author(payload) == "New episode available"
+    [payload] = world.hook.messages.values()  # the grab's message was replaced
+    assert author(payload) == "New episode available"
 
 
 def test_pack_one_message_counts_imports(world):
@@ -350,9 +357,9 @@ def test_pack_one_message_counts_imports(world):
     for n, poll in enumerate(([20, 21], [22], [23])):
         world.client.records += [rec(rid, "downloadFolderImported", 5 + n, episode=ep(rid - 19)) for rid in poll]
         world.announcer.poll(T0 + 600 + n * 60)
-    assert len(world.hook.posts) == 1 and len(world.hook.edits) == 3
-    assert {mid for mid, _ in world.hook.edits} == {world.hook.posts[0][0]}
-    descriptions = [p["embeds"][0].get("description") for _, p in world.hook.edits]
+    assert len(world.hook.posts) == 2 and len(world.hook.edits) == 2  # the first import notifies, the rest edit it
+    assert {mid for mid, _ in world.hook.edits} == {world.hook.posts[1][0]} == set(world.hook.messages)
+    descriptions = [p["embeds"][0].get("description") for _, p in world.hook.posts[1:] + world.hook.edits]
     assert descriptions == ["2 of 4 imported", "3 of 4 imported", None]
     assert author(world.hook.edits[-1][1]) == "New episode available"
 
@@ -366,7 +373,7 @@ def test_upgrade_across_polls(world):
     world.announcer.poll(T0 + 300)
     world.client.records.append(rec(13, "downloadFolderImported", 6, episode=ep(1)))
     world.announcer.poll(T0 + 360)
-    payload = world.hook.edits[-1][1]
+    payload = world.hook.posts[-1][1]
     assert author(payload) == "Episode upgraded"
     assert fields(payload["embeds"][0])["Quality"] == "WEBDL-720p → WEBDL-1080p"
 
@@ -421,13 +428,13 @@ def test_deleted_message_posts_new(world):
     assert [author(p) for _, p in world.hook.posts] == ["Grabbed", "New episode available"]
 
 
-def test_failed_edits_grab_red(world):
+def test_failed_replaces_the_grab_in_red(world):
     started(world, 10)
     world.client.records.append(rec(11, "grabbed", 1, episode=ep(1)))
     world.announcer.poll(T0 + 60)
     world.client.records.append(rec(12, "downloadFailed", 5, episode=ep(1), message="Unpacking failed"))
     world.announcer.poll(T0 + 360)
-    payload = world.hook.edits[-1][1]
+    payload = world.hook.posts[-1][1]
     assert author(payload) == "Download failed" and fields(payload["embeds"][0])["Reason"] == "Unpacking failed"
 
 
@@ -479,7 +486,7 @@ def test_state_survives_restart(world):
     world.announcer = world.make()
     world.client.records.append(rec(12, "downloadFolderImported", 5, episode=ep(1)))
     assert world.announcer.poll(T0 + 360) == 1
-    assert len(world.hook.posts) == 1 and len(world.hook.edits) == 1
+    assert len(world.hook.posts) == 2 and len(world.hook.messages) == 1  # it still knew the grab's message
 
 
 def test_pages_until_last_id(world):
@@ -502,7 +509,7 @@ def test_radarr_grab_and_import(world):
                              dict(RGRAB, id=13, date=at(3), eventType="downloadFolderImported")]
     world.announcer.poll(T0 + 300)
     assert author(world.hook.posts[0][1]) == "Grabbed"
-    payload = world.hook.edits[-1][1]
+    payload = world.hook.posts[-1][1]
     assert author(payload) == "Movie upgraded"
     assert fields(payload["embeds"][0])["Quality"] == "WEBDL-480p → Bluray-720p"
     assert "SECRETKEY" not in json.dumps(world.hook.messages)
@@ -598,7 +605,7 @@ def test_upgrade_mark_survives_a_failed_post(world):
     world.hook.fail = None
     world.announcer = world.make()  # and a restart in between
     world.announcer.poll(T0 + 420)
-    payload = world.hook.edits[-1][1]
+    payload = world.hook.posts[-1][1]
     assert author(payload) == "Episode upgraded"
     assert fields(payload["embeds"][0])["Quality"] == "WEBDL-720p → WEBDL-1080p"
 
@@ -807,7 +814,7 @@ def test_import_reads_the_files_media_info(world):
     world.announcer.poll(T0 + 60)
     world.client.records += [rec(12, "downloadFolderImported", 2, dl="p", episode=ep(1), fileId=55)]
     world.announcer.poll(T0 + 120)
-    f = fields(world.hook.edits[-1][1]["embeds"][0])
+    f = fields(world.hook.posts[-1][1]["embeds"][0])
     assert (f["Audio"], f["Subtitles"]) == ("Japanese · AAC 2.0", "Arabic, English")
     assert "Container" not in f and "Video" not in f
     world.client.records += [rec(13, "downloadFolderImported", 3, dl="p", episode=ep(2), fileId=56)]
@@ -842,7 +849,7 @@ def test_added_without_files_waits_for_the_first_download(world):
     assert world.announcer.check_library(T0 + 1200) == 0
     world.client.items[-1] = dict(empty, statistics={"episodeFileCount": 1})
     assert world.announcer.check_library(T0 + 30 * 86400) == 1  # whenever the first file lands
-    assert world.hook.posts[0][1]["embeds"][0]["title"] == "Vought Rising (2022)"
+    assert world.hook.posts[0][1]["embeds"][0]["title"] == "New series added: Vought Rising (2022)"
     assert world.announcer.check_library(T0 + 30 * 86400 + 600) == 0
 
 
@@ -894,3 +901,187 @@ def test_announcer_posts_as_the_bot_with_the_apps_icon(world):
         assert (p["username"], p["avatar_url"], p["embeds"][0]["author"]["icon_url"]) == ("Release Bot", tux, AVATAR)
     assert len(world.hook.posts) == 2
 
+
+
+# --- the status in the title, and an outcome that notifies ---
+
+def title(payload):
+    return payload["embeds"][0]["title"]
+
+
+def current(world):
+    """What the channel shows, oldest first."""
+    return [title(p) for p in world.hook.messages.values()]
+
+
+def radarr_world(world, *records):
+    """A Radarr announcer that has seen nothing yet, then the records."""
+    world.announcer = world.make("radarr")
+    world.client.records.append(dict(RGRAB, id=10))
+    world.announcer.poll(T0)
+    world.client.records += list(records)
+
+
+def movie(file_id):
+    return dict(MOVIE, movieFileId=file_id)
+
+
+def test_titles_lead_with_the_status():
+    view = view_from("radarr", RGRAB)
+    name = "Planes, Trains and Automobiles (1987)"
+    for stage, upgrade, status in (("grabbed", False, "New release grabbed"), ("grabbed", True, "Upgrade grabbed"),
+                                   ("imported", False, "Imported"), ("upgraded", False, "Upgrade imported"),
+                                   ("failed", False, "Download failed")):
+        view.stage, view.upgrade = stage, upgrade
+        assert embed(view)["title"] == f"{status}: {name}"
+    assert embed(view_from_item("radarr", MOVIE))["title"] == f"New movie added: {name}"
+    assert embed(view_from_item("sonarr", SERIES))["title"].startswith("New series added: ")
+    half = pack(4, imported=2)
+    half.stage = "imported"
+    assert embed(half)["title"].startswith("Partly imported: ")
+
+
+def test_grab_of_a_movie_with_a_file_is_an_upgrade(world):
+    radarr_world(world, dict(RGRAB, id=11, date=at(1), movie=movie(55)))
+    world.client.files = {55: {"quality": {"quality": {"name": "WEBDL-480p"}}}}
+    world.announcer.poll(T0 + 60)
+    [(_, p)] = world.hook.posts
+    assert title(p).startswith("Upgrade grabbed: ")
+    assert fields(p["embeds"][0])["Quality"] == "WEBDL-480p → Bluray-720p"
+
+
+def test_grab_of_a_movie_without_a_file_is_new(world):
+    radarr_world(world, dict(RGRAB, id=11, date=at(1), movie=movie(0)))
+    world.announcer.poll(T0 + 60)
+    [(_, p)] = world.hook.posts
+    assert title(p).startswith("New release grabbed: ") and world.client.asked == []
+
+
+def test_unreadable_old_file_is_still_an_upgrade(world):
+    radarr_world(world, dict(RGRAB, id=11, date=at(1), movie=movie(55)))
+    world.client.files = {55: RuntimeError("GET /moviefile/55 -> 500")}
+    world.announcer.poll(T0 + 60)
+    [(_, p)] = world.hook.posts
+    assert title(p).startswith("Upgrade grabbed: ") and fields(p["embeds"][0])["Quality"] == "Bluray-720p"
+
+
+def test_grab_already_imported_by_the_time_its_read_is_judged_by_history(world):
+    """The movie's file id is today's: after a fast import it's the file this very grab brought."""
+    done = movie(56)
+    radarr_world(world, dict(RGRAB, id=11, date=at(1), movie=done),
+                 dict(RGRAB, id=12, date=at(2), movie=done, eventType="downloadFolderImported"))
+    world.announcer.poll(T0 + 180)
+    assert title(world.hook.posts[0][1]).startswith("New release grabbed: ")
+    assert current(world) == ["Imported: Planes, Trains and Automobiles (1987)"]
+
+
+def test_grab_already_upgraded_by_the_time_its_read(world):
+    done = movie(56)
+    radarr_world(world, dict(RGRAB, id=11, date=at(1), movie=done),
+                 dict(RGRAB, id=12, date=at(2), movie=done, eventType="movieFileDeleted", downloadId=None,
+                      quality={"quality": {"name": "WEBDL-480p"}}, data={"reason": "Upgrade"}),
+                 dict(RGRAB, id=13, date=at(3), movie=done, eventType="downloadFolderImported"))
+    world.announcer.poll(T0 + 240)
+    assert title(world.hook.posts[0][1]).startswith("Upgrade grabbed: ")
+    assert current(world) == ["Upgrade imported: Planes, Trains and Automobiles (1987)"]
+
+
+def test_sonarr_grab_is_an_upgrade_only_if_every_episode_has_a_file(world):
+    started(world, 10)
+    has, lacks = dict(ep(1), episodeFileId=70), dict(ep(2), episodeFileId=0)
+    world.client.records += [rec(11, "grabbed", 1, dl="a", episode=has), rec(12, "grabbed", 1, dl="b", episode=has),
+                             rec(13, "grabbed", 1, dl="b", episode=lacks)]
+    world.announcer.poll(T0 + 60)
+    assert [t.split(":")[0] for t in current(world)] == ["Upgrade grabbed", "New release grabbed"]
+
+
+@pytest.mark.parametrize("event,status", [("downloadFolderImported", "Imported"), ("downloadFailed", "Download failed")])
+def test_outcome_is_a_new_message_and_the_grabs_goes(world, event, status):
+    started(world, 10)
+    world.client.records.append(rec(11, "grabbed", 1, episode=ep(1)))
+    world.announcer.poll(T0 + 60)
+    world.client.records.append(rec(12, event, 5, episode=ep(1)))
+    world.announcer.poll(T0 + 360)
+    assert len(world.hook.posts) == 2 and world.hook.edits == []
+    assert world.hook.deleted == [world.hook.posts[0][0]]
+    assert [t.split(":")[0] for t in current(world)] == [status]
+    assert world.hook.posts[1][1]["embeds"][0]["timestamp"] == at(5)  # when it happened, not the grab
+
+
+def test_grab_stays_until_its_outcome_is_posted(world):
+    started(world, 10)
+    world.client.records.append(rec(11, "grabbed", 1, episode=ep(1)))
+    world.announcer.poll(T0 + 60)
+    world.client.records.append(rec(12, "downloadFolderImported", 5, episode=ep(1)))
+    world.hook.fail = "failed"
+    world.announcer.poll(T0 + 360)
+    assert world.hook.deleted == [] and len(world.hook.messages) == 1
+
+
+def test_a_delete_discord_didnt_take_is_retried_after_a_restart(world):
+    started(world, 10)
+    world.client.records.append(rec(11, "grabbed", 1, episode=ep(1)))
+    world.announcer.poll(T0 + 60)
+    world.client.records.append(rec(12, "downloadFolderImported", 5, episode=ep(1)))
+    world.hook.fail_delete = "failed"
+    world.announcer.poll(T0 + 360)
+    assert len(world.hook.messages) == 2 and world.alerts == []
+    world.hook.fail_delete = None
+    world.announcer = world.make()
+    world.announcer.poll(T0 + 420)
+    assert [t.split(":")[0] for t in current(world)] == ["Imported"] and len(world.hook.posts) == 2
+    assert world.announcer.state["stale"] == []
+
+
+def test_upgraded_season_pack_is_one_notification(world):
+    """Sonarr logs delete, import, delete, import: the post covers them all, not "1 of 4"."""
+    started(world, 10)
+    world.client.records += [rec(11 + i, "grabbed", 1, episode=dict(ep(i + 1), episodeFileId=70 + i)) for i in range(4)]
+    world.announcer.poll(T0 + 60)
+    for i in range(4):
+        world.client.records += [
+            rec(20 + 2 * i, "episodeFileDeleted", 5, dl=None, episode=ep(i + 1), quality="WEBDL-720p", reason="Upgrade"),
+            rec(21 + 2 * i, "downloadFolderImported", 5, episode=ep(i + 1))]
+    world.announcer.poll(T0 + 360)
+    assert len(world.hook.posts) == 2 and world.hook.edits == []
+    assert [t.split(":")[0] for t in current(world)] == ["Upgrade imported"]
+    assert world.announcer.state["upgrades"] == {} and world.announcer.state["last_id"] == 27
+
+
+def test_a_later_downloads_upgrade_isnt_credited_to_the_one_before(world):
+    started(world, 10)
+    world.client.records += [
+        rec(11, "downloadFolderImported", 1, dl="a", episode=ep(1), quality="WEBDL-720p"),
+        rec(12, "episodeFileDeleted", 2, dl=None, episode=ep(1), quality="WEBDL-720p", reason="Upgrade"),
+        rec(13, "downloadFolderImported", 2, dl="b", episode=ep(1))]
+    world.announcer.poll(T0 + 180)
+    assert [t.split(":")[0] for t in current(world)] == ["Imported", "Upgrade imported"]
+
+
+def test_downloaded_title_gets_no_added_post_on_top(world):
+    world.announcer = world.make("radarr")
+    world.client.items = [dict(MOVIE, id=1)]
+    world.client.records.append(dict(RGRAB, id=10))
+    world.announcer.poll(T0)
+    world.announcer.check_library(T0)
+    world.client.items.append(dict(MOVIE, id=31, added=at(0), hasFile=False))
+    world.announcer.check_library(T0 + 30)
+    world.client.records.append(dict(RGRAB, id=11, date=at(1), eventType="downloadFolderImported"))
+    world.announcer.poll(T0 + 90)
+    world.client.items[-1] = dict(world.client.items[-1], hasFile=True)
+    assert world.announcer.check_library(T0 + 120) == 0
+    assert current(world) == ["Imported: Planes, Trains and Automobiles (1987)"]
+    assert world.announcer.state["pending"] == {} and world.announcer.check_library(T0 + 90 * 86400) == 0
+
+
+def test_webhook_delete():
+    from sonarr.announce import Webhook
+    sent = []
+
+    class Session:
+        def request(self, method, url, **kw):
+            sent.append((method, url))
+            return Resp(204)
+
+    Webhook(HOOK, Session()).delete("777")
+    assert sent == [("DELETE", HOOK + "/messages/777")]
