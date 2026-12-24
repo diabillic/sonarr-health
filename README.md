@@ -109,9 +109,10 @@ To set it up:
 When `DISCORD_BOT_TOKEN` and `LIST_REVIEW_CHANNEL_ID` are set, the agent posts an interactive card to Discord whenever an enabled import list adds a new series:
 
 - **Import-list tag prerequisite:** Sonarr's `/api/v3` API does not report which series came from an import list directly, so configure a tag on each enabled import list in Sonarr (**Settings → Import Lists → Tags**). The agent matches newly added series whose `tags` overlap with any enabled auto-add import list's tags (and logs a one-time reminder if an enabled list has no tags).
-- **Add:** keeps the series in Sonarr and clears the buttons.
+- **List settings:** in **Settings → Import Lists**, set **Monitor** to `None` and turn off **Search for Missing Episodes** on each list. Sonarr otherwise downloads the series before you've seen the card.
+- **Add:** monitors the series with all its seasons and episodes (except specials) and starts an automatic search. If Sonarr can't be reached, the card keeps its buttons so you can try again.
 - **Remove:** cancels any active queue download for the series, deletes the series and its files, and adds an import-list exclusion (`addImportListExclusion=true`) so the list won't re-add it.
-- **Safety & persistence:** First run baselines existing series without posting; more than 15 new list additions in one cycle sends one summary warning instead of flooding the channel; button clicks require `DISCORD_ALLOWED_USERS` (fail-closed when empty) and honour `DRY_RUN=true`. State lives in `list-review.json` beside `state.json` and keeps buttons active across restarts for 14 days.
+- **Safety & persistence:** First run baselines existing series without posting; more than 15 new list additions in one cycle sends one summary warning instead of flooding the channel; button clicks require `DISCORD_ALLOWED_USERS` (fail-closed when empty) and honour `DRY_RUN=true`. State lives in `list-review.json` beside `state.json` and keeps buttons active across restarts for 14 days. A series you never act on stays in Sonarr unmonitored.
 - The bot uses `Intents.none()` and only responds to `sonarr_list:*` component IDs, so it can safely share a Discord bot token with other agents. It needs View Channel, Send Messages, and Embed Links in `LIST_REVIEW_CHANNEL_ID`.
 
 ## Deployment

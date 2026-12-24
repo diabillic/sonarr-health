@@ -2,7 +2,8 @@
 
 Sonarr's /api/v3 does not expose an import-list membership endpoint like Radarr, so list additions
 are identified by matching each newly added series's `tags` against the `tags` configured on
-enabled Sonarr import lists. State persists in list-review.json beside state.json for 14 days.
+enabled Sonarr import lists. Add monitors the series and searches; set the lists to add unmonitored
+without searching so nothing downloads first. State persists in list-review.json beside state.json for 14 days.
 """
 
 from __future__ import annotations
@@ -73,7 +74,7 @@ def _status_line(record: dict) -> tuple[str, int]:
     status = record.get("status")
     by = str(record.get("by") or "someone")
     if status == "kept":
-        return f"✅ Kept by {by}", GREEN
+        return f"✅ Added by {by}", GREEN
     if status == "removed":
         return f"🗑️ Removed & excluded by {by}", RED
     return "⏳ Waiting for review", PURPLE
@@ -270,6 +271,7 @@ class ListReviewManager:
                     sections=[Section("", [
                         f"Series: {', '.join(sample)}{suffix}",
                         "Too many list additions in a single cycle; review them directly in Sonarr.",
+                        "Any the lists added unmonitored won't download until you monitor them.",
                     ])],
                     author=f"Sonarr ({instance.name}) list review" if len(self.cfg.instances) > 1 else "Sonarr list review",
                 ))
@@ -364,6 +366,21 @@ class ListReviewManager:
                         self._save()
                     delivered += 1
 
+    def _settle(self, pid: str, snap: dict, status: str, user_name: str) -> None:
+        """Record the outcome and redraw the card without its buttons."""
+        with self.lock:
+            rec = self._data["posts"].get(pid)
+            if rec:
+                rec["status"] = status
+                rec["by"] = user_name
+                self._save()
+                updated = dict(rec)
+            else:
+                updated = {**snap, "status": status, "by": user_name}
+            chat = self.chat
+        if chat and updated.get("msg"):
+            chat.edit(pid, updated["msg"], render_embed(updated), buttons_for(updated))
+
     def click(self, action: str, pid: str, user_id: int, user_name: str) -> str:
         """Handle an Add or Remove button click; returns ephemeral response text."""
         if not self.cfg.discord_allowed_users:
@@ -387,32 +404,33 @@ class ListReviewManager:
             title = _display_title(snap)
             inst_name = snap.get("instance_name") or "Sonarr"
 
-            if action == "add":
-                with self.lock:
-                    rec = self._data["posts"].get(pid)
-                    if not rec:
-                        return "That post is too old to act on."
-                    rec["status"] = "kept"
-                    rec["by"] = user_name
-                    self._save()
-                    updated = dict(rec)
-                    chat = self.chat
-                if chat and updated.get("msg"):
-                    chat.edit(pid, updated["msg"], render_embed(updated), buttons_for(updated))
-                return f"Kept {title} in {inst_name}."
-
-            if action != "remove":
+            if action not in ("add", "remove"):
                 return f"Unknown action: {action}"
 
             if self.cfg.dry_run:
+                if action == "add":
+                    return f"[dry run] Would monitor {title} in {inst_name} and search for it."
                 return f"[dry run] Would remove {title} from {inst_name} and add an import-list exclusion."
 
             inst = self._instance_by_slug(str(snap.get("instance") or ""))
             if inst is None:
-                return f"Instance {inst_name!r} is no longer configured; remove it manually in Sonarr."
+                return f"Instance {inst_name!r} is no longer configured; {action} it manually in Sonarr."
 
             client = self.client_factory(inst.url, inst.api_key)
             item_id = int(snap["item_id"])
+
+            if action == "add":
+                try:
+                    client.monitor_series(item_id)
+                    client.search_series(item_id)
+                except (requests.RequestException, SonarrError) as exc:
+                    if _is_http_status(exc, 404):
+                        return f"{title} is no longer in {inst_name}, so there's nothing to add."
+                    log.warning("List review add failed for %s (%s): %s", title, inst.slug, type(exc).__name__)
+                    return f"Couldn't add {title} in {inst_name} ({type(exc).__name__}); try again."
+                self._settle(pid, snap, "kept", user_name)
+                return f"Added {title} in {inst_name}: it's monitored and a search has started."
+
             try:
                 for q in client.queue():
                     if q.get("seriesId") == item_id:
@@ -442,18 +460,7 @@ class ListReviewManager:
                 log.warning("List review remove failed for %s (%s): %s", title, inst.slug, type(exc).__name__)
                 return f"Couldn't remove {title} from {inst_name} ({type(exc).__name__}); try again."
 
-            with self.lock:
-                rec = self._data["posts"].get(pid)
-                if rec:
-                    rec["status"] = "removed"
-                    rec["by"] = user_name
-                    self._save()
-                    updated = dict(rec)
-                else:
-                    updated = {**snap, "status": "removed", "by": user_name}
-                chat = self.chat
-            if chat and updated.get("msg"):
-                chat.edit(pid, updated["msg"], render_embed(updated), buttons_for(updated))
+            self._settle(pid, snap, "removed", user_name)
             return f"Removed {title} from {inst_name} and added an import-list exclusion."
         finally:
             with self.lock:

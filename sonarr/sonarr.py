@@ -184,6 +184,18 @@ class Sonarr:
             },
         )
 
+    def monitor_series(self, series_id: int) -> None:
+        """Monitor the series and every season and episode except specials."""
+        series_id = _require_int_id(series_id, "series_id")
+        self._req("GET", f"/series/{series_id}")  # seasonpass answers a missing series with a vague 500
+        self._req("POST", "/seasonpass", json={
+            "series": [{"id": series_id, "monitored": True}],
+            "monitoringOptions": {"monitor": "all"},
+        })
+
+    def search_series(self, series_id: int) -> None:
+        self.command("SeriesSearch", seriesId=_require_int_id(series_id, "series_id"))
+
     def delete_series(self, series_id: int, *, delete_files: bool, add_exclusion: bool) -> None:
         series_id = _require_int_id(series_id, "series_id")
         self._req("DELETE", f"/series/{series_id}", params={
