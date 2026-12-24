@@ -600,6 +600,13 @@ class Announcer:
                     left.append(mid)
         self.state["stale"] = left
 
+    def _over(self, run_: list[dict], records: list[dict]) -> bool:
+        """Whether a grab's download has already imported or failed, in the records just read."""
+        download = run_[0].get("downloadId")
+        return bool(download) and any(
+            r.get("downloadId") == download and int(r["id"]) > int(run_[-1]["id"])
+            and EVENTS.get(r.get("eventType", "")) in ("imported", "failed") for r in records)
+
     def _replaced_file(self, rec: dict, records: list[dict]) -> tuple[bool, int, str]:
         """Whether a grab replaces a file: (it does, the file's id if it's still there, its quality if known).
 
@@ -668,6 +675,10 @@ class Announcer:
         view.episodes.sort(key=lambda e: (e["season"], e["number"]))
         items = [self._item_id(r) for r in run_ if self._item_id(r)]
         upgraded = set(entry.get("upgraded", [])) if entry else set()
+        if stage == "grabbed" and not entry and self._over(run_, records):
+            # Only its outcome is posted, a moment from now; what was grabbed is kept for a pack's count.
+            self.state["messages"][download] = {"id": "", "at": now, "view": view.dump(), "upgraded": []}
+            return True
         if stage == "grabbed":
             view.stage = "grabbed"
             if not entry or view.upgrade:  # a pack's later grab can only make it less of an upgrade
@@ -697,7 +708,8 @@ class Announcer:
         # An outcome is a new message, so it notifies; a pack's later imports only edit it.
         done = ("imported", "upgraded")
         replaced = ""
-        if entry and view.stage != "grabbed" and before != view.stage and not (before in done and view.stage in done):
+        outcome = view.stage != "grabbed" and before != view.stage and not (before in done and view.stage in done)
+        if entry and (outcome or not entry["id"]):  # no id: a grab that wasn't posted
             replaced, entry = entry["id"], None
             view.first_at = str(first.get("date") or view.first_at)
         payload = render(view, self.name, self.avatar, self.public_url, self.icon)

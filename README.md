@@ -72,7 +72,8 @@ and nothing in Sonarr needs configuring.
   - "Upgrade imported: …" (blue) when it replaced a file, with old → new quality.
   - "Download failed: …" (red) when it fails, with the reason.
 - **An outcome is a new message,** and the grab's is deleted: Discord notifies on a new message but not on
-  an edit. So a download notifies twice, and the channel still shows it once.
+  an edit. So a download notifies twice, and the channel still shows it once. One that's over before the agent
+  reads its grab notifies only once, with the outcome.
 - **Season packs** are one message too. If only some episodes are in, it says "Partly imported: …" and
   counts "4 of 12 imported"; later episodes edit it without notifying again.
 - **New series** get a "New series added" post (purple) once the series has a file, unless a download of

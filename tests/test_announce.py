@@ -503,8 +503,9 @@ def test_radarr_grab_and_import(world):
     world.announcer = world.make("radarr")
     world.client.records.append(dict(RGRAB, id=10))
     world.announcer.poll(T0)
-    world.client.records += [dict(RGRAB, id=11, date=at(1)),
-                             dict(RGRAB, id=12, date=at(2), eventType="movieFileDeleted", downloadId=None,
+    world.client.records.append(dict(RGRAB, id=11, date=at(1)))
+    world.announcer.poll(T0 + 60)
+    world.client.records += [dict(RGRAB, id=12, date=at(2), eventType="movieFileDeleted", downloadId=None,
                                   quality={"quality": {"name": "WEBDL-480p"}}, data={"reason": "Upgrade"}),
                              dict(RGRAB, id=13, date=at(3), eventType="downloadFolderImported")]
     world.announcer.poll(T0 + 300)
@@ -965,25 +966,82 @@ def test_unreadable_old_file_is_still_an_upgrade(world):
     assert title(p).startswith("Upgrade grabbed: ") and fields(p["embeds"][0])["Quality"] == "Bluray-720p"
 
 
-def test_grab_already_imported_by_the_time_its_read_is_judged_by_history(world):
-    """The movie's file id is today's: after a fast import it's the file this very grab brought."""
+def test_grab_is_judged_by_history_before_todays_file(world):
+    """The movie's file id is today's: another download may have brought that file since the grab."""
     done = movie(56)
-    radarr_world(world, dict(RGRAB, id=11, date=at(1), movie=done),
-                 dict(RGRAB, id=12, date=at(2), movie=done, eventType="downloadFolderImported"))
+    other = dict(RGRAB, id=12, date=at(2), movie=done, eventType="downloadFolderImported", downloadId="other")
+    radarr_world(world, dict(RGRAB, id=11, date=at(1), movie=done), other)
     world.announcer.poll(T0 + 180)
-    assert title(world.hook.posts[0][1]).startswith("New release grabbed: ")
-    assert current(world) == ["Imported: Planes, Trains and Automobiles (1987)"]
+    assert [title(p).split(":")[0] for _, p in world.hook.posts] == ["New release grabbed", "Imported"]
 
 
-def test_grab_already_upgraded_by_the_time_its_read(world):
+def test_grab_whose_replaced_file_is_gone_by_the_time_its_read(world):
     done = movie(56)
     radarr_world(world, dict(RGRAB, id=11, date=at(1), movie=done),
                  dict(RGRAB, id=12, date=at(2), movie=done, eventType="movieFileDeleted", downloadId=None,
-                      quality={"quality": {"name": "WEBDL-480p"}}, data={"reason": "Upgrade"}),
-                 dict(RGRAB, id=13, date=at(3), movie=done, eventType="downloadFolderImported"))
-    world.announcer.poll(T0 + 240)
-    assert title(world.hook.posts[0][1]).startswith("Upgrade grabbed: ")
-    assert current(world) == ["Upgrade imported: Planes, Trains and Automobiles (1987)"]
+                      quality={"quality": {"name": "WEBDL-480p"}}, data={"reason": "Upgrade"}))
+    world.announcer.poll(T0 + 180)
+    [(_, p)] = world.hook.posts
+    assert title(p).startswith("Upgrade grabbed: ")
+    assert fields(p["embeds"][0])["Quality"] == "WEBDL-480p → Bluray-720p"
+
+
+@pytest.mark.parametrize("event,status", [("downloadFolderImported", "Imported"), ("downloadFailed", "Download failed")])
+def test_download_over_before_its_read_notifies_once(world, event, status):
+    started(world, 10)
+    world.client.records += [rec(11, "grabbed", 1, episode=ep(1)), rec(12, event, 1, episode=ep(1))]
+    world.announcer.poll(T0 + 90)
+    [(_, p)] = world.hook.posts
+    assert title(p).startswith(f"{status}: ") and world.hook.edits == [] and world.hook.deleted == []
+
+
+def test_fast_upgrade_notifies_once_as_an_upgrade(world):
+    started(world, 10)
+    world.client.records += [
+        rec(11, "grabbed", 1, episode=dict(ep(1), episodeFileId=70)),
+        rec(12, "episodeFileDeleted", 1, dl=None, episode=ep(1), quality="WEBDL-720p", reason="Upgrade"),
+        rec(13, "downloadFolderImported", 1, episode=ep(1))]
+    world.announcer.poll(T0 + 90)
+    [(_, p)] = world.hook.posts
+    assert title(p).startswith("Upgrade imported: ") and fields(p["embeds"][0])["Quality"] == "WEBDL-720p → WEBDL-1080p"
+
+
+def test_fast_start_of_a_pack_still_counts_all_its_episodes(world):
+    started(world, 10)
+    world.client.records += [rec(11 + i, "grabbed", 1, episode=ep(i + 1)) for i in range(4)]
+    world.client.records += [rec(15, "downloadFolderImported", 1, episode=ep(1))]
+    world.announcer.poll(T0 + 90)
+    [(mid, p)] = world.hook.posts
+    assert title(p).startswith("Partly imported: ") and p["embeds"][0]["description"] == "1 of 4 imported"
+    world.client.records += [rec(16 + i, "downloadFolderImported", 2, episode=ep(i + 2)) for i in range(3)]
+    world.announcer.poll(T0 + 150)
+    assert len(world.hook.posts) == 1 and title(world.hook.messages[mid]).startswith("Imported: ")
+
+
+def test_fast_download_is_posted_once_discord_is_back(world):
+    started(world, 10)
+    world.client.records += [rec(11 + i, "grabbed", 1, episode=ep(i + 1)) for i in range(2)]
+    world.client.records += [rec(13, "downloadFolderImported", 1, episode=ep(1))]
+    world.hook.fail = "failed"
+    world.announcer.poll(T0 + 90)
+    assert world.hook.posts == []
+    world.hook.fail = None
+    world.announcer = world.make()  # and a restart in between
+    world.announcer.poll(T0 + 150)
+    [(_, p)] = world.hook.posts
+    assert p["embeds"][0]["description"] == "1 of 2 imported"
+
+
+def test_unposted_grab_is_never_edited(world):
+    """The outcome was refused, so there's no message; what comes next is posted."""
+    started(world, 10)
+    world.client.records += [rec(11, "grabbed", 1, episode=ep(1)), rec(12, "downloadFolderImported", 1, episode=ep(1))]
+    world.hook.fail = "rejected"
+    world.announcer.poll(T0 + 90)
+    world.hook.fail = None
+    world.client.records.append(rec(13, "grabbed", 3, episode=ep(2)))
+    world.announcer.poll(T0 + 210)
+    assert len(world.hook.posts) == 1 and world.hook.edits == [] and "" not in world.hook.deleted
 
 
 def test_sonarr_grab_is_an_upgrade_only_if_every_episode_has_a_file(world):
