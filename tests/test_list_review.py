@@ -285,7 +285,8 @@ def test_multi_instance_anime_tag_and_target_client(tmp_path):
     mgr.check_instance(insts[1], client_anime, T0 + timedelta(minutes=10))
 
     pid, _, embed, _ = chat.posted[0]
-    assert embed["author"]["name"] == "[Anime] Sonarr · Added by import list"
+    assert embed["author"]["name"] == "Sonarr · Added by import list"
+    assert embed["title"] == "Added by list: Frieren (2026) [Anime]"
     assert embed["url"] == "https://anime.example/series/frieren-2026"
     ans = mgr.click("remove", pid, ALLOWED_USER, "Bill")
     assert "Removed Frieren (2026)" in ans

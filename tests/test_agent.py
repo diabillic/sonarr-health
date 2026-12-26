@@ -1715,7 +1715,7 @@ def test_escalate_includes_instance_name_in_prompt(tmp_path, monkeypatch):
     assert "Instance:" not in captured[1]
 
 
-def test_tagged_webhook_prefixes_post_and_edit_without_mutating_or_doubling():
+def test_tagged_webhook_ends_the_title_with_the_tag_without_mutating_or_doubling():
     from sonarr.__main__ import _TaggedWebhook
 
     calls = []
@@ -1751,18 +1751,19 @@ def test_tagged_webhook_prefixes_post_and_edit_without_mutating_or_doubling():
     assert msg_id == "msg-42"
     assert payload == orig_snapshot  # caller's payload must never be mutated
     posted = calls[0][2]
-    assert posted["embeds"][0]["author"] == {"name": "[Anime] Grabbed", "icon_url": "https://example.invalid/icon.png"}
+    assert posted["embeds"][0]["title"] == "Show [Anime]"
+    assert posted["embeds"][0]["author"] == {"name": "Grabbed", "icon_url": "https://example.invalid/icon.png"}
     assert posted["embeds"][1]["author"] == {"name": ""}
     assert "author" not in posted["embeds"][2]
 
-    already_tagged = {"embeds": [{"author": {"name": "[Anime] New episode available"}}]}
+    already_tagged = {"embeds": [{"author": {"name": "New episode available [Anime]"}}]}
     wh.edit("msg-42", already_tagged)
     assert calls[1][0] == "edit" and calls[1][1] == "msg-42"
-    assert calls[1][2]["embeds"][0]["author"]["name"] == "[Anime] New episode available"
+    assert calls[1][2]["embeds"][0]["author"]["name"] == "New episode available [Anime]"
 
     fresh_edit = {"embeds": [{"author": {"name": "Download failed"}}]}
     wh.edit("msg-42", fresh_edit)
-    assert calls[2][2]["embeds"][0]["author"]["name"] == "[Anime] Download failed"
+    assert calls[2][2]["embeds"][0]["author"]["name"] == "Download failed [Anime]"
     assert fresh_edit["embeds"][0]["author"]["name"] == "Download failed"
 
     wh.delete("msg-42")
@@ -1771,10 +1772,11 @@ def test_tagged_webhook_prefixes_post_and_edit_without_mutating_or_doubling():
     titled = {"embeds": [{"title": "Imported: Show: Part Two (2026)"}, {"title": "Imported: " + "T" * 246}]}
     wh.post(titled)
     once = calls[4][2]
-    assert once["embeds"][0]["title"] == "Imported: [Anime] Show: Part Two (2026)"  # where a notification shows it
+    assert once["embeds"][0]["title"] == "Imported: Show: Part Two (2026) [Anime]"  # where a notification shows it
     assert len(once["embeds"][1]["title"]) == 256  # Discord rejects a longer one
+    assert once["embeds"][1]["title"].endswith("… [Anime]")  # the name is cut, never the tag
     wh.edit("msg-42", once)
-    assert calls[5][2]["embeds"][0]["title"] == once["embeds"][0]["title"]
+    assert calls[5][2]["embeds"] == once["embeds"]
 
 
 def test_multi_announcer_isolates_instance_failures():

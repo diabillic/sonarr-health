@@ -63,9 +63,7 @@ def _poster_url(series: dict) -> str:
 def _author_name(record: dict) -> str:
     tag = str(record.get("announce_tag") or "").strip()
     inst = str(record.get("instance_name") or "Sonarr").strip()
-    if tag:
-        return f"[{tag}] Sonarr · Added by import list"
-    if inst.lower() != "sonarr":
+    if not tag and inst.lower() != "sonarr":  # a tagged instance shows its tag at the end of the title
         return f"Sonarr ({inst}) · Added by import list"
     return "Sonarr · Added by import list"
 
@@ -78,6 +76,13 @@ def _status_line(record: dict) -> tuple[str, int]:
     if status == "removed":
         return f"🗑️ Removed & excluded by {by}", RED
     return "⏳ Waiting for review", PURPLE
+
+
+def _card_title(record: dict) -> str:
+    """Phones only show the title, so the instance's tag goes at its end."""
+    tag = str(record.get("announce_tag") or "").strip()
+    suffix = f" [{tag}]" if tag else ""
+    return _cut(f"Added by list: {_display_title(record)}", 256 - len(suffix)) + suffix
 
 
 def _display_title(record: dict) -> str:
@@ -112,7 +117,7 @@ def render_embed(record: dict, avatar: str = AVATAR) -> dict:
 
     embed: dict[str, Any] = {
         "author": {"name": _author_name(record)[:256]},
-        "title": _cut(f"Added by list: {_display_title(record)}", 256),  # phones only show the title
+        "title": _card_title(record),
         "color": colour,
         "fields": fields,
     }

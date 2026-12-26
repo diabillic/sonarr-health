@@ -54,8 +54,8 @@ ACTION_TOOLS = {"remove_queue_item", "import_files", "run_command"}
 
 
 class _TaggedWebhook:
-    """Wrap an announce webhook to put '[tag] ' before embed author names and, in titles, after the status
-    ("Imported: [tag] Name")."""
+    """Wrap an announce webhook to put ' [tag]' at the end of each embed's title ("Imported: Name [tag]"),
+    or of its author name when it has no title."""
 
     def __init__(self, webhook: Any, tag: str):
         self.webhook = webhook
@@ -74,18 +74,19 @@ class _TaggedWebhook:
         embeds = out.get("embeds")
         if not isinstance(embeds, list) or not self.tag:
             return out
-        prefix = f"[{self.tag}] "
+        suffix = f" [{self.tag}]"
+
+        def tagged(text: str, limit: int) -> str:
+            return text if text.endswith(suffix) else announce.cut(text, limit - len(suffix)) + suffix
+
         tagged_embeds = []
         for embed in embeds:
             e = dict(embed)
             author = e.get("author")
-            if isinstance(author, dict):
-                name = author.get("name")
-                if isinstance(name, str) and name and not name.startswith(prefix):
-                    e["author"] = {**author, "name": f"{prefix}{name}"}
-            status, sep, rest = str(e.get("title") or "").partition(": ")
-            if sep and not rest.startswith(prefix):
-                e["title"] = announce.cut(f"{status}{sep}{prefix}{rest}", announce.TITLE_LIMIT)
+            if e.get("title"):
+                e["title"] = tagged(str(e["title"]), announce.TITLE_LIMIT)
+            elif isinstance(author, dict) and author.get("name"):
+                e["author"] = {**author, "name": tagged(str(author["name"]), announce.TITLE_LIMIT)}
             tagged_embeds.append(e)
         out["embeds"] = tagged_embeds
         return out

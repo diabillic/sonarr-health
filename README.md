@@ -100,8 +100,8 @@ and nothing in Sonarr needs configuring.
     Discord's reason.
 - **Its state** lives in `announce.json` beside `state.json` (with `announce-<slug>.json` for each
   additional instance in `SONARR_INSTANCES`). When an instance includes the optional `announce_tag`
-  field (e.g. `Anime`), its `#announce` posts carry `[Anime]` in the
-  header and the title ("Imported: [Anime] …").
+  field (e.g. `Anime`), its `#announce` posts and import-list cards end their title with `[Anime]`
+  ("Imported: … [Anime]").
 
 To set it up:
 1. Create a webhook in the channel (Channel settings → Integrations → Webhooks).
