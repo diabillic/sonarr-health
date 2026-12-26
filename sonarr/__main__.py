@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 import requests
 
-from . import announce, health, list_bot
+from . import announce, health, list_bot, quiet
 from .bus import Approvals, BusTool, Runtime, serve_mcp
 from .config import Config, SonarrInstance
 from .escalate import Tool, _build_tools, escalate
@@ -315,6 +315,9 @@ def run_all_cycles(
     list_review: ListReviewManager | None = None,
 ) -> list[Finding]:
     """Run check cycles sequentially across all configured instances with per-instance isolation."""
+    if quiet.active(quiet.windows()):  # e.g. a nightly backup is restarting the containers
+        log.info("Quiet window: skipping this cycle")
+        return []
     all_findings: list[Finding] = []
     for runner in runners:
         try:
